@@ -5,7 +5,7 @@
 #
 # 与开发版的关键差异：
 #   1. restart: unless-stopped —— 容器崩溃 / 宿主机重启后自动拉起
-#   2. 只把 api 的 8080 绑到 127.0.0.1，由宿主机 Nginx 反代 443；
+#   2. 只把 api 的 8089 绑到 127.0.0.1，由宿主机 Nginx 反代 443；
 #      redis / postgres / qdrant 完全不映射宿主机端口
 #   3. 去掉 ./app、./contracts 源码热挂载 —— 镜像自包含，改代码必须重新 build
 #   4. Redis 开启 AOF + 独立数据卷（否则重启后配额与 reserve 预占全丢）
@@ -25,7 +25,7 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8089:8089"
     env_file:
       - .env
     environment:
@@ -51,7 +51,7 @@ services:
       # 备份与回滚 = 备份整个 ./data 目录 + 下面三个命名卷。
       - ./data:/app/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8089/health', timeout=3)"]
       interval: 15s
       timeout: 5s
       retries: 5

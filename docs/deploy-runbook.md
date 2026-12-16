@@ -1,4 +1,4 @@
-# 部署运行手册（后端 agent 侧）
+﻿# 部署运行手册（后端 agent 侧）
 
 > 目标：**本周五前进入正式版，且能拿到可信的用户 id**。
 > 前提：小程序已备案、已正式上线，域名 / 证书 / request 合法域名 / AI 类目均已就绪；
@@ -22,7 +22,7 @@
 域名不变 → 合法域名白名单不用改 → 不需要因为域名变更重新审核。
 
 ```
-小程序 ──HTTPS(原域名, 已备案)──> Nginx(管理员持有) ──> 127.0.0.1:8080 ──> api 容器
+小程序 ──HTTPS(原域名, 已备案)──> Nginx(管理员持有) ──> 127.0.0.1:8089 ──> api 容器
                                         │                        ├─ redis    (配额/预占)
                                         └─(保留 dify upstream)    ├─ postgres (会话/STM)
                                                                   └─ qdrant   (RAG 向量)
@@ -32,7 +32,7 @@
 
 ## 1. 先发这一段给后端老师（一次问清，避免来回）
 
-> 我在把线上 AI 问答的后端从 dify 换成自建 agent（Docker Compose 四容器，HTTP :8080）。
+> 我在把线上 AI 问答的后端从 dify 换成自建 agent（Docker Compose 四容器，HTTP :8089）。
 > 域名和 Nginx 不在我这边，需要确认 6 件事，麻烦帮我看下：
 >
 > 1. 现在小程序请求 AI 走的是**哪个域名 / 哪条路径**？是直连 `api.dify.ai`，
@@ -41,7 +41,7 @@
 >    还是 **workflow `/v1/workflows/run`（入参 `inputs`）**？有无前端调用代码片段或抓包样例？
 > 3. 前端调用时传的 **`user` 字段是什么值**（openid / unionid / 业务 uid / 随机串）？
 >    这个请求**前面有没有统一登录网关**在鉴权？网关能不能把可信 uid 注入请求头？
-> 4. 能否在 Nginx 上**加一条 upstream 指向我提供的 `IP:8080`**，与 dify 那条并存、
+> 4. 能否在 Nginx 上**加一条 upstream 指向我提供的 `IP:8089`**，与 dify 那条并存、
 >    用开关或按比例分流？我需要能秒级切回 dify。
 > 5. 小程序的 **AppID / AppSecret** 由谁保管？（若走 `wx.login` 换 openid 需要）
 > 6. 换成阿里云通义千问后，AI 问答类目挂的**技术主体**是否需要更新为阿里云，
@@ -95,16 +95,16 @@ docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml ps
 
 # 5) 健康检查
-curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8089/health
 #    期望： {"ok":true,"redis":true,"qwen_configured":true,"postgres_saver":true,...}
 #    qwen_configured=false → API KEY 没读到（检查 .env 是否带 BOM / 键名是否有多余字符）
 
 # 6) 冒烟：按现有 v0.1 契约打一轮完整会话
-curl -s -X POST http://127.0.0.1:8080/v1/sessions \
+curl -s -X POST http://127.0.0.1:8089/v1/sessions \
   -H "Content-Type: application/json" \
   -d '{"user_token":"uid:smoke_test_001"}'
 #    拿到 session_id 后：
-curl -s -X POST http://127.0.0.1:8080/v1/chat \
+curl -s -X POST http://127.0.0.1:8089/v1/chat \
   -H "Content-Type: application/json" \
   -d '{"user_token":"uid:smoke_test_001","session_id":"<上一步返回的>","message":"上海有哪些好玩的"}'
 #    期望 200 + answer + request_id；检查 data/logs/<今天>.jsonl 有对应 telemetry
@@ -128,12 +128,12 @@ mkdir -p /opt/airline_travel_agent
 
 cd /opt/airline_travel_agent
 docker compose -f docker-compose.prod.yml up -d --build
-curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8089/health
 ```
 
 要点：
 
-- prod compose 已把 api 的 8080 **只绑 127.0.0.1**，redis/pg/qdrant 不映射宿主机端口，
+- prod compose 已把 api 的 8089 **只绑 127.0.0.1**，redis/pg/qdrant 不映射宿主机端口，
   公网只应看到 Nginx 的 443。
 - `./data` 目录必须一并带上并定期备份（知识库 + `logs/*.jsonl` + `ltm_mock.json`）。
 - 三个命名卷 `airline_travel_agent_pgdata` / `_qdrant` / `_redisdata` 也要纳入备份。
@@ -145,7 +145,7 @@ curl -s http://127.0.0.1:8080/health
 
 ```nginx
 upstream ai_agent {
-    server 127.0.0.1:8080;      # agent 与 Nginx 同机；不同机则填内网 IP
+    server 127.0.0.1:8089;      # agent 与 Nginx 同机；不同机则填内网 IP
     keepalive 32;
 }
 # 保留原有 dify upstream 不动，用于回滚
@@ -223,7 +223,7 @@ location /agent/ {
 | ③ 正式 | 周五 | 灰度放大 → 正式切换；dify 保留待观察；验收清单逐项打勾 | 非 mock |
 
 **阶段门**：可以「先上云、后补鉴权」。红线只有一条——**任何公网流量到达 agent 之前，
-`AUTH_MODE` 必须已不是 `mock`**。阶段 ① 里 8080 只绑 `127.0.0.1`、Nginx 不挂 agent location，
+`AUTH_MODE` 必须已不是 `mock`**。阶段 ① 里 8089 只绑 `127.0.0.1`、Nginx 不挂 agent location，
 公网根本访问不到，mock 没有可被利用的入口。详见 `docs/HANDOFF.md` §8.1。
 后补改造只需重建一次镜像，不换服务器、不换域名、不动 `/v1/*` 契约。
 

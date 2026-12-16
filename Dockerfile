@@ -13,5 +13,5 @@ COPY scripts ./scripts
 COPY data/knowledge ./data/knowledge
 # app/static/chat.html 随 app 复制，供 /chat 会话预览（小程序对接同一 /v1/chat/stream）
 
-EXPOSE 8080
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+EXPOSE 8089
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8089"]

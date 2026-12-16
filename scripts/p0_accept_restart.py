@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.request
 
-BASE = os.getenv("API_BASE", "http://127.0.0.1:8080")
+BASE = os.getenv("API_BASE", "http://127.0.0.1:8089")
 ADMIN = os.getenv("ADMIN_TOKEN", "")
 API_CONTAINER = os.getenv("API_CONTAINER", "airline_travel_agent-api")
 UID = f"p0_rst_{int(time.time())}"

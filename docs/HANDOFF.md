@@ -1,4 +1,4 @@
-# 后端交接说明：airline_travel_agent 部署
+﻿# 后端交接说明：airline_travel_agent 部署
 
 > **面向：负责云服务器 / Nginx 的后端同事。读这一份就够，不需要了解项目历史。**
 > 交接人：agent 侧开发　｜　目标：本周五前把线上 AI 问答后端从 dify 切到本服务
@@ -16,7 +16,7 @@
 1. 从私有库拉代码到云服务器；
 2. 按 `.env.example` 生成 `.env` 并填入密钥（**密钥不走 GitHub**）；
 3. `docker compose -f docker-compose.prod.yml up -d --build` 起 4 个容器；
-4. 在 Nginx 上**加一条 upstream 指向 `127.0.0.1:8080`**，dify 那条保留用于回滚。
+4. 在 Nginx 上**加一条 upstream 指向 `127.0.0.1:8089`**，dify 那条保留用于回滚。
 
 > ⚠️ 概念澄清：**不是把代码「部署到小程序后端」**。微信小程序本身只是前端，
 > 没有可上传后端代码的地方。本服务部署在**公司云服务器**上，由原有域名的 Nginx 转发。
@@ -106,13 +106,13 @@ git status --short                     # 不应出现 .env
 |---|---|
 | 系统 | Linux（Ubuntu 22.04 / Debian 12 / 同等），Docker Engine ≥ 24，Compose v2+ |
 | 规格 | ≥ 2 vCPU / 4 GB 内存 / 20 GB 可用磁盘（PG + Qdrant 向量 + 镜像） |
-| 端口 | api 只绑 `127.0.0.1:8080`；redis / postgres / qdrant **不映射宿主机端口** |
-| 安全组 | 只放行 22（SSH）、443；**不要放行 8080 / 6379 / 5432 / 6333 / 6334** |
-| 与 Nginx 关系 | 同机最简单；不同机则把 compose 里的 `127.0.0.1:8080` 改为内网 IP 绑定 |
+| 端口 | api 只绑 `127.0.0.1:8089`；redis / postgres / qdrant **不映射宿主机端口** |
+| 安全组 | 只放行 22（SSH）、443；**不要放行 8089 / 6379 / 5432 / 6333 / 6334** |
+| 与 Nginx 关系 | 同机最简单；不同机则把 compose 里的 `127.0.0.1:8089` 改为内网 IP 绑定 |
 
 ```bash
 docker --version && docker compose version
-ss -lntp | grep -E ':(8080|6379|5432|6333)\b' || echo "端口无冲突"
+ss -lntp | grep -E ':(8089|6379|5432|6333)\b' || echo "端口无冲突"
 ```
 
 ---
@@ -129,7 +129,7 @@ docker compose -f docker-compose.prod.yml up -d --build
 docker compose -f docker-compose.prod.yml ps
 
 # 3) 健康检查（四项都应为 true）
-curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8089/health
 # {"ok":true,"redis":true,"qwen_configured":true,"postgres_saver":true,...}
 # qwen_configured=false → .env 的 DASHSCOPE_API_KEY 没读到，检查键名 / BOM / 占位符
 
@@ -140,10 +140,10 @@ docker compose -f docker-compose.prod.yml exec api python scripts/ingest_pvg_air
 #    其余机场脚本按需：ingest_{jhg,ljg,wnz,airport_rag_fine}.py
 
 # 5) 本机冒烟（仅验证链路，不对外）
-SID=$(curl -s -X POST http://127.0.0.1:8080/v1/sessions \
+SID=$(curl -s -X POST http://127.0.0.1:8089/v1/sessions \
   -H 'Content-Type: application/json' \
   -d '{"user_token":"uid:smoke_test_001"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["session_id"])')
-curl -s -X POST http://127.0.0.1:8080/v1/chat \
+curl -s -X POST http://127.0.0.1:8089/v1/chat \
   -H 'Content-Type: application/json' \
   -d "{\"user_token\":\"uid:smoke_test_001\",\"session_id\":\"$SID\",\"message\":\"上海有哪些好玩的\"}"
 #    期望 200 + answer + request_id；data/logs/<今天>.jsonl 有 telemetry
@@ -159,7 +159,7 @@ curl -s -X POST http://127.0.0.1:8080/v1/chat \
 
 ```nginx
 upstream ai_agent {
-    server 127.0.0.1:8080;      # 与 Nginx 同机；不同机填内网 IP
+    server 127.0.0.1:8089;      # 与 Nginx 同机；不同机填内网 IP
     keepalive 32;
 }
 # 原有 dify upstream 保持不动，用于回滚
@@ -212,7 +212,7 @@ dify 服务在观察期内不要下线。
 
 | 阶段 | 能做什么 | `AUTH_MODE` | 公网可达 |
 |---|---|---|---|
-| ① 上云联调（周一–周三） | clone、起 4 容器、灌 RAG、`/health`、内网冒烟、压测、验证镜像与网络链路 | `mock` ✅ 允许 | **否**：8080 只绑 127.0.0.1，Nginx 不挂 agent location |
+| ① 上云联调（周一–周三） | clone、起 4 容器、灌 RAG、`/health`、内网冒烟、压测、验证镜像与网络链路 | `mock` ✅ 允许 | **否**：8089 只绑 127.0.0.1，Nginx 不挂 agent location |
 | ② 身份改造（周三–周四） | 落地登录接口 / 网关注入、切换 `AUTH_MODE`、清理 mock 期测试数据、重建镜像 | 必须已改 | 否 |
 | ③ 灰度→正式（周四–周五） | 加 `location /agent/`、按 uid 1% 灰度、逐步放大 | 必须已改 | 是 |
 

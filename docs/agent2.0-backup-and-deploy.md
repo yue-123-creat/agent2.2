@@ -1,4 +1,4 @@
-# agent2.0 备份、改动清单与上云替换说明
+﻿# agent2.0 备份、改动清单与上云替换说明
 
 > **工作约定（必须遵守）**  
 > 1. 目录 `D:\Projects\agent2.0` 为本阶段 **备份 + 开发树**。  
@@ -22,7 +22,7 @@
 
 | 栈 | Compose | 入口 | 说明 |
 |---|---|---|---|
-| 原项目 | `airline_travel_agent/docker-compose.prod.yml` | `http://127.0.0.1:8080` | 基线代码 |
+| 原项目 | `airline_travel_agent/docker-compose.prod.yml` | `http://127.0.0.1:8089` | 基线代码 |
 | agent2 | `agent2.0/docker-compose.compare.yml` | `http://127.0.0.1:8081` | 优化代码；**共用**原栈 postgres/redis/qdrant |
 
 ```powershell

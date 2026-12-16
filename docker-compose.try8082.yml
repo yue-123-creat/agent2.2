@@ -14,7 +14,7 @@ services:
     image: agent22-api:latest
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8082:8080"
+      - "127.0.0.1:8082:8089"
     env_file:
       - .env
     environment:
@@ -29,7 +29,7 @@ services:
     volumes:
       - ./data:/app/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8089/health', timeout=3)"]
       interval: 15s
       timeout: 5s
       retries: 5

@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8-sig", extra="ignore")
 
     app_host: str = "0.0.0.0"
-    app_port: int = 8080
+    app_port: int = 8089
     log_level: str = "INFO"
     # 应用时区（统一时钟的基准，见 app/clock.py）。
     # ⚠️ 所有面向用户的「今天」与配额日界都按此时区算 —— 改这里等于改全站日界。

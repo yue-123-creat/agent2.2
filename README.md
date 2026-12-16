@@ -31,7 +31,7 @@ copy .env.example .env
 docker compose up --build
 ```
 
-- API: http://127.0.0.1:8080/docs  
+- API: http://127.0.0.1:8089/docs  
 - 鉴权 mock：`user_token` = `uid:<user_id>`
 
 若在**容器外**跑 uvicorn，请把 `.env` 改成：

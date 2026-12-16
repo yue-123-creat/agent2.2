@@ -6,7 +6,7 @@ services:
     container_name: airline_travel_agent-api
     build: .
     ports:
-      - "8080:8080"
+      - "8089:8089"
     env_file:
       - .env
     environment:

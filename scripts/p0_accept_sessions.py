@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-BASE = os.getenv("API_BASE", "http://127.0.0.1:8080")
+BASE = os.getenv("API_BASE", "http://127.0.0.1:8089")
 ADMIN = os.getenv("ADMIN_TOKEN", "")
 UID = f"p0_iso_{int(time.time())}"
 TOKEN = f"uid:{UID}"
