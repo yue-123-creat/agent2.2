@@ -1,0 +1,51 @@
+# 与原项目并排对比用：只起 agent2.0 的 api，复用原栈的 postgres/redis/qdrant（同数据、不同代码）。
+# 原项目： http://127.0.0.1:8080  （airline_travel_agent）
+# 本栈：   http://127.0.0.1:8081  （agent2）
+#
+# 前提：原项目 compose 已在跑（网络 airline_travel_agent_default 存在）。
+# 启动： docker compose -f docker-compose.compare.yml up -d --build
+# 停止： docker compose -f docker-compose.compare.yml down
+
+name: agent2
+
+services:
+  api:
+    container_name: agent2-api
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agent2-api:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8081:8080"
+    env_file:
+      - .env
+    environment:
+      # 直连原项目容器名（同一 Docker 网络）
+      REDIS_URL: redis://airline_travel_agent-redis:6379/0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-qa}:${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD 强口令}@airline_travel_agent-postgres:5432/${POSTGRES_DB:-travel_qa}
+      QDRANT_URL: http://airline_travel_agent-qdrant:6333
+      QWEN_CHAT_MODEL: ${QWEN_CHAT_MODEL:-qwen-plus}
+      QWEN_INGEST_MODEL: ${QWEN_INGEST_MODEL:-qwen-flash}
+      QWEN_REASON_MODEL: ${QWEN_REASON_MODEL:-qwen-plus}
+      QWEN_HARD_MODEL: ${QWEN_HARD_MODEL:-qwen-max}
+      AUTH_MODE: ${AUTH_MODE:?请在 .env 显式设置 AUTH_MODE（生产环境禁止留空）}
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    networks:
+      - airline_travel_agent_default
+
+networks:
+  airline_travel_agent_default:
+    external: true

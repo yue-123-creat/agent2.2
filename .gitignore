@@ -1,0 +1,32 @@
+# 环境与密钥：绝不能进仓库
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.local_backup
+
+# 本地备份 / 数据库转储
+qdrant_storage.tgz
+backup.sql
+
+# 虚拟环境与缓存
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# 测试集不上传（公开仓库只放可复现代码）
+tests/
+
+# 临时脚本 / 调试产物
+_tmp_*.py
+_env_dump.txt
+
+# 运行时数据：只保留构建镜像所需的知识库
+data/*
+!data/knowledge/
+!data/knowledge/**

@@ -1,0 +1,4 @@
+﻿agent2.0 working tree
+Source: D:\Projects\airline_travel_agent
+Rule: edit here first; after test, copy files back to source; then deploy listed paths to cloud.
+See docs\agent2.0-backup-and-deploy.md

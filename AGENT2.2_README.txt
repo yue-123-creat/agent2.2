@@ -1,0 +1,22 @@
+agent2.2 — forked from agent2.0 for reasoning / model upgrades.
+
+Do NOT edit agent2.0 for these experiments; land changes here first.
+
+What's new vs agent2.0:
+1) Model tiering (no turbo):
+   - Ingest / STM summary / LLM rerank → qwen-flash
+   - Main answer + core reason → qwen-plus (QWEN_CHAT_MODEL / QWEN_REASON_MODEL)
+   - Hard-sample secondary (answer verify, hard travel/aviation) → qwen-max (QWEN_HARD_MODEL)
+2) Travel reply: evidence-bound reasoning; hard cases escalate to max.
+3) RAG path: default pool~20 → DashScope qwen3-rerank → top-k; notes/annotations
+   fused into rerank docs; eval via scripts/eval_rag_rerank.py (MRR/nDCG/p95).
+3b) Travel parallel retrieval: SQL∥Qdrant with city must + tags should
+   (progressive miss demotion + hit bonus); see docs/travel-retrieval-filter.md.
+3c) Mixed: one merge compose (no dual-write stitch). fast_mixed = parallel
+   evidence + merge; plan_exec (hard/multi-hop) = plan + check + merge.
+   Early SSE status during retrieve. See docs/reason-plan-merge.md.
+4) Smarter low-confidence clarify; mixed prefers travel over empty airport soothe.
+5) Aviation soothe / organize: more actionable boundary copy; hard queries → max.
+6) llm_budget_per_turn default 4 to leave room for verify.
+
+Toggle via .env (see .env.example). agent2.0 remains the stable baseline.
