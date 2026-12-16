@@ -15,7 +15,7 @@
 
 1. 从私有库拉代码到云服务器；
 2. 按 `.env.example` 生成 `.env` 并填入密钥（**密钥不走 GitHub**）；
-3. `docker compose -f docker-compose.prod.yml up -d --build` 起 4 个容器；
+3. `docker compose -f docker-compose.yml up -d --build` 起 4 个容器；
 4. 在 Nginx 上**加一条 upstream 指向 `127.0.0.1:8089`**，dify 那条保留用于回滚。
 
 > ⚠️ 概念澄清：**不是把代码「部署到小程序后端」**。微信小程序本身只是前端，
@@ -61,7 +61,7 @@ cd /opt/airline_travel_agent
 # 我方执行
 git archive --format=tar.gz -o airline_travel_agent.tar.gz main
 # 或构建好镜像后导出（更规范，服务器只需 Docker）
-docker compose -f docker-compose.prod.yml build api
+docker compose -f docker-compose.yml build api
 docker save airline_travel_agent-api:latest | gzip > agent-image.tar.gz
 # 你方执行
 docker load < agent-image.tar.gz
@@ -123,10 +123,10 @@ ss -lntp | grep -E ':(8089|6379|5432|6333)\b' || echo "端口无冲突"
 cd /opt/airline_travel_agent
 
 # 1) 起服务（首次会 build 镜像，约几分钟）
-docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f docker-compose.yml up -d --build
 
 # 2) 四个容器都要 Up，api / redis / postgres 应 healthy
-docker compose -f docker-compose.prod.yml ps
+docker compose -f docker-compose.yml ps
 
 # 3) 健康检查（四项都应为 true）
 curl -s http://127.0.0.1:8089/health
@@ -134,10 +134,10 @@ curl -s http://127.0.0.1:8089/health
 # qwen_configured=false → .env 的 DASHSCOPE_API_KEY 没读到，检查键名 / BOM / 占位符
 
 # 4) 首次部署需灌 RAG 向量数据（否则 travel_rag / aviation_rag 为空集合）
-docker compose -f docker-compose.prod.yml exec api python scripts/ensure_qdrant_collections.py
-docker compose -f docker-compose.prod.yml exec api python scripts/ingest_travel_rag.py
-docker compose -f docker-compose.prod.yml exec api python scripts/ingest_pvg_airport_rag.py
-#    其余机场脚本按需：ingest_{jhg,ljg,wnz,airport_rag_fine}.py
+docker compose -f docker-compose.yml exec api python scripts/ensure_qdrant_collections.py
+docker compose -f docker-compose.yml exec api python scripts/ingest_travel_rag.py
+docker compose -f docker-compose.yml exec api python scripts/ingest_airport_rag_fine.py --airports PVG
+#    其余机场按需：ingest_airport_rag_fine.py --airports LJG / ingest_airport_rag_new.py --airports SYX,KGT,XNN
 
 # 5) 本机冒烟（仅验证链路，不对外）
 SID=$(curl -s -X POST http://127.0.0.1:8089/v1/sessions \
@@ -220,7 +220,7 @@ dify 服务在观察期内不要下线。
 阶段 ① 服务对公网不可见，mock 没有可被利用的入口，因此完全可以先把环境跑起来。
 
 后补改造的成本很低：只改 `app/auth.py` 的 `parse_user_token` + 新增一个登录路由 +
-`config.py` 补几个字段，然后 `docker compose -f docker-compose.prod.yml up -d --build` 重建一次镜像。
+`config.py` 补几个字段，然后 `docker compose -f docker-compose.yml up -d --build` 重建一次镜像。
 **不换服务器、不换域名、不动 `/v1/*` 契约、不动容器拓扑**（`user_token` 已设计为对前端不透明）。
 唯一例外：若选模式 B（网关注入可信 uid 头），Nginx 那条变更需与身份改造一起做，管理员要配合两次。
 
@@ -268,8 +268,8 @@ location /agent-internal/ {
 |---|---|
 | `qwen_configured=false` | `.env` 键名 / BOM / 占位符；`env_file_encoding` 已用 `utf-8-sig` |
 | compose 报 `POSTGRES_PASSWORD` 必填 | `.env` 未设置强口令，这是有意设置的护栏 |
-| api 起不来、Postgres 连接失败 | `docker compose -f docker-compose.prod.yml logs postgres`；卷里残留旧密码时需对齐或清卷 |
-| 重启后配额 / 预占丢失 | 必须用 `docker-compose.prod.yml`（Redis 已开 AOF + 独立卷），别用开发版 `docker-compose.yml` |
+| api 起不来、Postgres 连接失败 | `docker compose -f docker-compose.yml logs postgres`；卷里残留旧密码时需对齐或清卷 |
+| 重启后配额 / 预占丢失 | 必须用 `docker-compose.yml`（Redis 已开 AOF + 独立卷），别用开发版 `docker-compose.yml` |
 | RAG 检索为空 | 未灌库，执行 §5 第 4 步；确认 `QDRANT_URL=http://qdrant:6333` |
 | 改代码后不生效 | prod 已去掉源码热挂载，必须 `up -d --build` 重新构建 |
 | chat 超 60s 断开 | 一期走同步 `/v1/chat` + 超时兜底；二期上 SSE / 异步任务轮询 |
@@ -285,4 +285,4 @@ location /agent-internal/ {
 | `contracts/v0.1/gateway-api.md` | `/v1/*` 接口契约 |
 | `docs/miniprog-session-contract.md` | 小程序会话三态契约（方案 A） |
 | `.env.example` | 完整环境变量模板（UTF-8 无 BOM） |
-| `docker-compose.prod.yml` | 生产编排（本文件使用的就是它） |
+| `docker-compose.yml` | 生产编排（本文件使用的就是它） |

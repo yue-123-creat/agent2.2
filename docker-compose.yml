@@ -1,52 +1,108 @@
-# 项目名会出现在 Docker Desktop 中（不再显示 travel-qa-*）
+# 核心编排（唯一保留的 compose 文件）：本地开发 / 上云部署共用。
+# 启动： docker compose up -d --build
+# 停止： docker compose down            （数据卷不会被删除）
+# 查看： docker compose ps / logs -f api
+#
+# 说明：
+#   1. restart: unless-stopped —— 容器崩溃 / 宿主机重启后自动拉起
+#   2. api 的 8089 只绑到 127.0.0.1，公网入口交给宿主机 Nginx 反代 443；
+#      postgres 同理仅本机调试用（DBeaver 等），不需要可删掉端口映射。
+#   3. 不带 ./app、./contracts 源码热挂载 —— 镜像自包含，改代码需重新 build。
+#      本地调试需要热更新时，自行临时加 volumes 挂载即可。
+#   4. Redis 开启 AOF + 独立数据卷（否则重启后配额与 reserve 预占全丢）
+#   5. 数据库凭据由 .env 的 POSTGRES_PASSWORD 统一派生，避免 DATABASE_URL 与 PG 密码不一致
+#   6. 日志轮转 + CPU / 内存上限，防止单个 LLM 长请求拖垮宿主机
+#
+# 上线前必须在 .env 中设置 POSTGRES_PASSWORD（强口令），否则 compose 会直接报错拒绝启动。
+
 name: airline_travel_agent
 
 services:
   api:
     container_name: airline_travel_agent-api
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
     ports:
-      - "8089:8089"
+      - "127.0.0.1:8089:8089"
     env_file:
       - .env
     environment:
       REDIS_URL: redis://redis:6379/0
-      # 凭据统一由 .env 的 POSTGRES_* 派生，避免 DATABASE_URL 与 PG 密码不一致
       DATABASE_URL: postgresql://${POSTGRES_USER:-qa}:${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD 强口令}@postgres:5432/${POSTGRES_DB:-travel_qa}
       QDRANT_URL: http://qdrant:6333
       QWEN_CHAT_MODEL: ${QWEN_CHAT_MODEL:-qwen-plus}
       QWEN_INGEST_MODEL: ${QWEN_INGEST_MODEL:-qwen-flash}
       QWEN_REASON_MODEL: ${QWEN_REASON_MODEL:-qwen-plus}
       QWEN_HARD_MODEL: ${QWEN_HARD_MODEL:-qwen-max}
+      AUTH_MODE: ${AUTH_MODE:?请在 .env 显式设置 AUTH_MODE（生产环境禁止留空）}
     depends_on:
       redis:
-        condition: service_started
+        condition: service_healthy
       postgres:
         condition: service_healthy
       qdrant:
+        # api 启动时不会主动连 Qdrant（app/rag/search.py 首次检索才建连），
+        # 且 qdrant 镜像内不保证有 curl/wget，故不加 healthcheck，避免假失败。
         condition: service_started
     volumes:
-      - ./app:/app/app
-      - ./contracts:/app/contracts
+      # 保留 ./data：knowledge 静态库 + 运行时 logs/*.jsonl + ltm_mock.json。
+      # 备份与回滚 = 备份整个 ./data 目录 + 下面几个命名卷。
       - ./data:/app/data
-      # knowledge JSON mounted for P1 travel retrieval；静态会话页随 app/static 挂载
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8089/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+        reservations:
+          memory: 512M
 
   redis:
     container_name: airline_travel_agent-redis
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - airline_travel_agent_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
 
   postgres:
     container_name: airline_travel_agent-postgres
-    # 本地用 DaoCloud/轩辕拉完后 tag 为 postgres:15-alpine；上云同样用此官方名
     image: postgres:15-alpine
+    restart: unless-stopped
+    # 仅本机调试（DBeaver 等）；不上公网。云上若不需要图形工具可删掉这段。
+    ports:
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-qa}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD 强口令}
       POSTGRES_DB: ${POSTGRES_DB:-travel_qa}
-    ports:
-      - "5432:5432"
     volumes:
       - airline_travel_agent_pgdata:/var/lib/postgresql/data
       - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql:ro
@@ -54,19 +110,40 @@ services:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-qa} -d ${POSTGRES_DB:-travel_qa}"]
       interval: 3s
       timeout: 5s
-      retries: 10
+      retries: 12
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
 
-  # P2 向量库：travel_rag / aviation_rag 分 Collection 隔离
   qdrant:
     container_name: airline_travel_agent-qdrant
-    # 本机已有 v1.13.2；升到 v1.20.0 会重新拉镜像，需要时再改
     image: qdrant/qdrant:v1.13.2
-    ports:
-      - "6333:6333"
-      - "6334:6334"
+    restart: unless-stopped
+    environment:
+      # 与 .env 的 QDRANT_API_KEY 保持一致；api 客户端通过 env_file 读取同名变量
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?请在 .env 设置 QDRANT_API_KEY}
     volumes:
       - airline_travel_agent_qdrant:/qdrant/storage
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
 
 volumes:
   airline_travel_agent_pgdata:
   airline_travel_agent_qdrant:
+  airline_travel_agent_redisdata:

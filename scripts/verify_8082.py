@@ -1,4 +1,4 @@
-"""agent2.2 (8082) 回归验证脚本。
+"""agent2.2 (8089) 回归验证脚本。
 
 每次改代码 → 重建容器 → 跑这个脚本，快速确认没有回归。
 
@@ -6,8 +6,8 @@
     # 本地直跑（不依赖容器）
     $env:PYTHONPATH="."; python scripts/verify_8082.py
 
-    # 打到 8082 容器
-    $env:PYTHONPATH="."; python scripts/verify_8082.py --port 8082
+    # 打到 8089 容器
+    $env:PYTHONPATH="."; python scripts/verify_8082.py --port 8089
 
 覆盖：
     L0 健康检查 / 连通性
@@ -297,7 +297,7 @@ def l4_evidence(port: int) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=8082)
+    ap.add_argument("--port", type=int, default=8089)
     args = ap.parse_args()
 
     print(f"agent2.2 回归验证 → 127.0.0.1:{args.port}")

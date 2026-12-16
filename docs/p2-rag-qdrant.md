@@ -83,7 +83,7 @@ flowchart TD
 2. DashScope `RAG_RERANK_MODEL`（默认 `qwen3-rerank`）精排 → `RAG_RERANK_KEEP`（默认 5）  
 3. 失败回退 LLM rerank（`RAG_LLM_RERANK_ENABLED`）  
 4. 候选 < `RAG_RERANK_MIN_CANDIDATES` 时跳过精排  
-5. 评测：`python scripts/eval_rag_rerank.py`（MRR / nDCG@k / p95）  
+5. 评测：`python scripts/eval_rag_rerank.py`（MRR / nDCG@k / p95；该脚本为评测专用，按需从历史版本取回）  
 
 BM25 ∥ 向量 + RRF 仍为后续增强项（配置键已预留）。
 

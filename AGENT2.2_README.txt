@@ -9,7 +9,7 @@ What's new vs agent2.0:
    - Hard-sample secondary (answer verify, hard travel/aviation) → qwen-max (QWEN_HARD_MODEL)
 2) Travel reply: evidence-bound reasoning; hard cases escalate to max.
 3) RAG path: default pool~20 → DashScope qwen3-rerank → top-k; notes/annotations
-   fused into rerank docs; eval via scripts/eval_rag_rerank.py (MRR/nDCG/p95).
+   fused into rerank docs; eval via scripts/eval_rag_rerank.py (MRR/nDCG/p95, 见 docs/p2-rag-qdrant.md).
 3b) Travel parallel retrieval: SQL∥Qdrant with city must + tags should
    (progressive miss demotion + hit bonus); see docs/travel-retrieval-filter.md.
 3c) Mixed: one merge compose (no dual-write stitch). fast_mixed = parallel

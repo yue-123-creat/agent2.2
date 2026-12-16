@@ -226,7 +226,7 @@ VARIFLIGHT_MCP_URL=https://ai.variflight.com/servers/aviation/mcp
 
 密钥在 <https://ai.variflight.com/keys> 获取；**不进 Git**（`.env` 已被 `.gitignore` / `.dockerignore` 排除）。
 
-> ⚠ `.env` 改动后需 `docker compose -f docker-compose.try8082.yml up -d --force-recreate api`
+> ⚠ `.env` 改动后需 `docker compose -f docker-compose.yml up -d --force-recreate api`
 > （`env_file` 在容器创建时注入，改文件不会热更新）。
 > 该 compose **不挂载 `./app`**，改代码必须 `build` 重建镜像，否则跑的是镜像里的旧代码。
 

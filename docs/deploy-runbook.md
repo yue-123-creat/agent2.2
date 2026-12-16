@@ -58,7 +58,7 @@
 |---|---|---|---|
 | P0 | 冻结版本基线 | 仓库已 init / commit / push 到 `origin/main`；补打 tag：`git tag v0.1.0-baseline && git push origin v0.1.0-baseline` | ✅ 仓库已建，tag 待打 |
 | P0 | 修好环境变量模板 | 已重建 `.env.example`（UTF-8 无 BOM，补全被吞掉的 KEY） | ✅ 本次已做 |
-| P0 | 生产编排加固 | 已新增 `docker-compose.prod.yml` | ✅ 本次已做 |
+| P0 | 生产编排加固 | 已新增 `docker-compose.yml` | ✅ 本次已做 |
 | P0 | 镜像构建上下文清理 | 已新增 `.dockerignore`（排除 `.env` / `.venv` / 日志） | ✅ 本次已做 |
 | P0 | 定义身份契约 | 已新增 `contracts/v0.1/auth.md` | ✅ 本次已做 |
 | P0 | 本地按生产配置起一遍并冒烟 | 见 §3 | 待做 |
@@ -89,10 +89,10 @@ cp .env.example .env
 #    生成强口令： openssl rand -base64 24
 
 # 3) 用生产编排启动（注意：会重新 build 镜像，不再挂载源码）
-docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f docker-compose.yml up -d --build
 
 # 4) 看四个容器是否都 healthy
-docker compose -f docker-compose.prod.yml ps
+docker compose -f docker-compose.yml ps
 
 # 5) 健康检查
 curl -s http://127.0.0.1:8089/health
@@ -127,7 +127,7 @@ mkdir -p /opt/airline_travel_agent
 # scp -r ./airline_travel_agent user@host:/opt/
 
 cd /opt/airline_travel_agent
-docker compose -f docker-compose.prod.yml up -d --build
+docker compose -f docker-compose.yml up -d --build
 curl -s http://127.0.0.1:8089/health
 ```
 
