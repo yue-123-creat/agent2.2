@@ -1,19 +1,3 @@
-# 核心编排（唯一保留的 compose 文件）：本地开发 / 上云部署共用。
-# 启动： docker compose up -d --build
-# 停止： docker compose down            （数据卷不会被删除）
-# 查看： docker compose ps / logs -f api
-#
-# 说明：
-#   1. restart: unless-stopped —— 容器崩溃 / 宿主机重启后自动拉起
-#   2. api 的 8089 只绑到 127.0.0.1，公网入口交给宿主机 Nginx 反代 443；
-#      postgres 同理仅本机调试用（DBeaver 等），不需要可删掉端口映射。
-#   3. 不带 ./app、./contracts 源码热挂载 —— 镜像自包含，改代码需重新 build。
-#      本地调试需要热更新时，自行临时加 volumes 挂载即可。
-#   4. Redis 开启 AOF + 独立数据卷（否则重启后配额与 reserve 预占全丢）
-#   5. 数据库凭据由 .env 的 POSTGRES_PASSWORD 统一派生，避免 DATABASE_URL 与 PG 密码不一致
-#   6. 日志轮转 + CPU / 内存上限，防止单个 LLM 长请求拖垮宿主机
-#
-# 上线前必须在 .env 中设置 POSTGRES_PASSWORD（强口令），否则 compose 会直接报错拒绝启动。
 
 name: airline_travel_agent
 
