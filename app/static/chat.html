@@ -722,6 +722,17 @@
           }),
         });
         if (!resp.ok || !resp.body) {
+          // 429 等错误可能带结构化 detail（额度用尽）→ 交给 catch 温和展示
+          let detail = null;
+          try {
+            const j = await resp.json();
+            detail = j && j.detail ? j.detail : j;
+          } catch (_) {}
+          if (detail && (detail.kind || resp.status === 429)) {
+            const e = new Error(detail.message || "今日额度已用完");
+            e.quota = detail;
+            throw e;
+          }
           throw new Error("HTTP " + resp.status);
         }
         const reader = resp.body.getReader();
@@ -774,7 +785,14 @@
               );
               refreshHistory();
             } else if (ev.event === "error") {
-              throw new Error(ev.data.message || JSON.stringify(ev.data));
+              // 额度类错误不是故障：温和提示，不标红当成「出错」
+              const d = ev.data || {};
+              if (d.kind || d.status === 429) {
+                const e = new Error(d.message || "今日额度已用完");
+                e.quota = d;
+                throw e;
+              }
+              throw new Error(d.message || JSON.stringify(d));
             }
           }
         }
@@ -795,9 +813,22 @@
         const body = botEl.querySelector(".body");
         if (body) {
           body.style.display = "";
-          body.textContent = "出错：" + (err && err.message ? err.message : String(err));
+          if (err && err.quota) {
+            // 额度用尽：显示统一话术 + 恢复时刻，不显示「出错」
+            const q = err.quota;
+            let tip = q.message || "今日额度已用完，明天再一起聊天吧";
+            if (q.reset_at) {
+              const t = String(q.reset_at).replace("T", " ").slice(0, 16);
+              tip += "\n（额度将于 " + t + " 恢复）";
+            }
+            body.textContent = tip;
+            body.style.whiteSpace = "pre-line";
+            setStatus("额度已用完", "ok");
+          } else {
+            body.textContent = "出错：" + (err && err.message ? err.message : String(err));
+            setStatus("请求失败", "err");
+          }
         }
-        setStatus("请求失败", "err");
       } finally {
         sendBtn.disabled = false;
         input.focus();

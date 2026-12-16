@@ -41,19 +41,30 @@ def _handle(remote_name: str):
         local_name = vf.REMOTE_TOOL_MAP.get(remote_name, remote_name)
         allowed, reason = variflight_quota.allow_call(local_name)
         if not allowed:
+            from app.quota import messages
+
             return {
                 "ok": False,
-                "error": reason or "variflight_quota_exceeded",
+                "error": reason or messages.VARIFLIGHT_QUOTA,
                 "remote_tool": remote_name,
-                "text": (
-                    "飞常准每日查询额度已用完，今天暂时不能再查航班信息了。"
-                    "可以稍后再试，或先以航司 App / 机场航显屏为准。"
-                ),
+                "text": messages.flight_exhausted(),
                 "quota_exceeded": True,
             }
 
         res = vf.call_remote_tool(remote_name, args)
         if not res.get("ok"):
+            # 远端余额耗尽（403）→ 写当天标记，后续调用短路
+            if res.get("error") == "variflight_balance_exhausted":
+                variflight_quota.mark_balance_exhausted()
+                from app.quota import messages
+
+                return {
+                    "ok": False,
+                    "error": messages.VARIFLIGHT_BALANCE,
+                    "remote_tool": remote_name,
+                    "text": messages.flight_exhausted(balance=True),
+                    "quota_exceeded": True,
+                }
             # 远端工具级异常（MCP isError）：保留原文供排查
             return {
                 "ok": False,

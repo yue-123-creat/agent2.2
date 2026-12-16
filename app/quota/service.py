@@ -10,8 +10,26 @@ from app.quota.lua_scripts import CHECK_AND_RESERVE, COMMIT, RELEASE, SWEEP_EXPI
 
 
 class QuotaError(Exception):
-    def __init__(self, code: str, message: str = ""):
+    """额度不足。
+
+    ``kind`` 是原因码（quota_daily / quota_monthly / quota_session_turns），
+    ``used`` / ``limit`` 来自 lua 的返回（可能为 None），供 API 层组装结构化
+    响应与用户话术。
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        *,
+        kind: str = "",
+        used: int | None = None,
+        limit: int | None = None,
+    ):
         self.code = code
+        self.kind = kind or code
+        self.used = used
+        self.limit = limit
         self.message = message or code
         super().__init__(self.message)
 
@@ -53,7 +71,7 @@ class QuotaService:
         )
         status = _as_str(result[0])
         if status == "err":
-            raise QuotaError(_as_str(result[1]))
+            raise _quota_error(result)
         quota_left = int(_as_str(result[2]))
         return reserve_id, quota_left
 
@@ -77,6 +95,22 @@ class QuotaService:
         day_key, _ = self._day_month_keys(uid)
         raw = self.r.get(day_key)
         return int(raw or 0)
+
+
+def _quota_error(result) -> QuotaError:
+    """把 lua 的 ``{'err', code, used?, limit?}`` 转成 QuotaError。
+
+    只有 CHECK_AND_RESERVE 会带 used/limit；其它脚本的错误没有后两个字段。
+    """
+    code = _as_str(result[1]) if len(result) > 1 else "quota_error"
+    used = limit = None
+    if len(result) > 3:
+        try:
+            used = int(_as_str(result[2]))
+            limit = int(_as_str(result[3]))
+        except (TypeError, ValueError):
+            used = limit = None
+    return QuotaError(code, kind=code, used=used, limit=limit)
 
 
 def _as_str(v) -> str:

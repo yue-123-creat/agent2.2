@@ -109,6 +109,25 @@ def _reset_client() -> None:
         _client = None
 
 
+class McpHttpError(RuntimeError):
+    """远端 MCP 返回 HTTP 错误（带状态码与响应体片段）。"""
+
+    def __init__(self, status_code: int, body: str = ""):
+        self.status_code = status_code
+        self.body = (body or "").strip()
+        super().__init__(f"mcp_http_{status_code}")
+
+    @property
+    def balance_exhausted(self) -> bool:
+        """403 且响应体提到余额不足 → 账户余额耗尽（不是鉴权失败）。"""
+        if self.status_code != 403:
+            return False
+        low = self.body.lower()
+        return any(
+            k in low for k in ("insufficient balance", "balance", "余额", "欠费", "quota")
+        )
+
+
 def _rpc(method: str, params: dict[str, Any] | None = None, rid: int = 1) -> dict[str, Any]:
     """One JSON-RPC round-trip. Raises on transport/HTTP errors."""
     payload: dict[str, Any] = {
@@ -120,7 +139,7 @@ def _rpc(method: str, params: dict[str, Any] | None = None, rid: int = 1) -> dic
     client = _shared_client()
     resp = client.post(mcp_url(), json=payload)
     if resp.status_code >= 400:
-        raise RuntimeError(f"mcp_http_{resp.status_code}")
+        raise McpHttpError(resp.status_code, resp.text[:500])
     try:
         return resp.json()
     except ValueError as exc:
@@ -171,6 +190,25 @@ def call_remote_tool(name: str, args: dict[str, Any] | None = None) -> dict[str,
         }
     try:
         data = _rpc("tools/call", {"name": name, "arguments": args or {}}, rid=3)
+    except McpHttpError as exc:
+        # 403 余额不足 → 明确原因码，上层据此写「当天已耗尽」标记并短路
+        if exc.balance_exhausted:
+            logger.warning("variflight balance exhausted: %s", exc.body[:200])
+            return {
+                "ok": False,
+                "error": "variflight_balance_exhausted",
+                "text": None,
+                "data": None,
+                "raw": {"status_code": exc.status_code},
+            }
+        logger.warning("variflight mcp http error: %s", exc)
+        return {
+            "ok": False,
+            "error": f"variflight_call_failed:{type(exc).__name__}:{exc}",
+            "text": None,
+            "data": None,
+            "raw": {"status_code": exc.status_code},
+        }
     except Exception as exc:  # noqa: BLE001
         logger.warning("variflight mcp call failed: %s", exc)
         return {

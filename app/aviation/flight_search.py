@@ -1223,10 +1223,9 @@ def build_flight_search_text(
             "不是这一班没有体验数据。恢复后我可以再补上。）"
         )
     elif comfort_note == "comfort_quota_exhausted":
-        lines.append(
-            "（本轮舒适度查询额度已用完，暂缺；"
-            "您指定某一班，我可以单独查那一班的舒适度。）"
-        )
+        from app.quota import messages
+
+        lines.append(f"（{messages.comfort_exhausted()}）")
     elif comfort_note == "comfort_quota_partial":
         lines.append(
             f"（舒适度只查了前 {comfort_queried_count} 班，其余未查；"
@@ -1550,6 +1549,12 @@ def run_flight_search(
     if not res.get("ok"):
         err = str(res.get("error") or "lookup_failed")
         diag["flags"].append(f"flight_search_tool_{err}")
+        if err == "variflight_quota_exhausted":
+            # 今日航班查询额度已用完：不再说「暂时查不到」，与每日额度同口径
+            from app.quota import messages
+
+            diag["flags"].append("flight_variflight_quota_exhausted")
+            return messages.flight_exhausted(), diag
         if err.endswith(":10"):
             # 远端明确答复「暂无数据」→ 不是故障，如实说没有
             return (

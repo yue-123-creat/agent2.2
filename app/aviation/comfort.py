@@ -172,11 +172,14 @@ def _classify_failure(res: dict[str, Any]) -> tuple[str, str]:
     text = str(res.get("text") or res.get("remote_error") or "").lower()
     err = str(res.get("error") or "").lower()
 
-    # 余额不足 —— 飞常准控制台的账户余额用完了
+    # 余额不足 —— 飞常准控制台的账户余额用完了（当天标记后不再请求远端）
     if "insufficient balance" in text or "余额不足" in text or "balance" in text:
+        from app.tools import variflight_quota
+
+        variflight_quota.mark_balance_exhausted()
         return (
             "comfort_service_unavailable",
-            "舒适度数据暂时查不到（飞常准账户余额不足，正在联系充值）",
+            "舒适度数据暂时查不到（飞常准账户余额已用完，明天恢复后再补）",
         )
     # 鉴权 / 权限
     if "401" in text or "403" in text and "balance" not in text:

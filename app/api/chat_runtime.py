@@ -36,6 +36,24 @@ def _ensure_session(c: AppContainer, uid: str, session_id: str | None) -> str:
     return session_id
 
 
+def _quota_detail(e: QuotaError) -> dict[str, Any]:
+    """把 QuotaError 组装成结构化 429 detail（含用户话术与恢复时刻）。
+
+    前端按 ``kind`` 区分展示：额度类用温和提示，不当成「出错」。
+    """
+    from app.clock import quota_reset_at
+    from app.quota import messages
+
+    return {
+        "code": e.code,
+        "kind": e.kind,
+        "used": e.used,
+        "limit": e.limit,
+        "reset_at": quota_reset_at(e.kind),
+        "message": messages.chat_exhausted(e.kind),
+    }
+
+
 def _build_state(
     *,
     request_id: str,
@@ -169,7 +187,7 @@ async def run_chat_turn(
     try:
         reserve_id, quota_left = c.quota.check_and_reserve(uid, session_id, est)
     except QuotaError as e:
-        raise HTTPException(status_code=429, detail={"code": e.code, "message": e.message})
+        raise HTTPException(status_code=429, detail=_quota_detail(e))
 
     ltm = c.ltm.get(uid)
     state = _build_state(
@@ -225,7 +243,7 @@ async def iter_chat_sse(c: AppContainer, body: ChatRequest, uid: str) -> AsyncIt
         yield _sse("error", {"status": e.status_code, **detail})
         return
     except QuotaError as e:
-        yield _sse("error", {"status": 429, "code": e.code, "message": e.message})
+        yield _sse("error", {"status": 429, **_quota_detail(e)})
         return
     except Exception as e:
         yield _sse("error", {"message": str(e)})

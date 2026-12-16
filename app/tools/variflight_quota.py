@@ -13,7 +13,13 @@
     - 每天最多 ``variflight_daily_max_calls`` 次计费调用
     - ⚠️ **不限制单轮次数** —— 一轮里可能返回 9 班航班、逐班查舒适度，
       这些都是用户明确要求的。卡在「每轮 N 次」上会让用户拿到半截结果。
-    - 超出 → 工具返回 ``variflight_quota_exceeded``，**不调远端**（省下费用）
+    - 超出 → 工具返回 ``variflight_quota_exhausted``，**不调远端**（省下费用）
+
+余额耗尽
+--------
+远端真的返回 403 余额不足时，``mark_balance_exhausted()`` 写当天标记，
+之后当天所有调用直接短路（不再打远端）。标记按应用时区日界自然过期。
+原因码与本地日限额相同（对用户是同一件事），细节在日志里区分。
 
 为什么全局而不是 per-session
 -----------------------------
@@ -69,6 +75,54 @@ def _day_key() -> str:
     return f"variflight:daily_calls:{day_key()}"
 
 
+def _exhausted_key() -> str:
+    """远端余额耗尽标记（按应用时区日界）。"""
+    from app.clock import day_key
+
+    return f"variflight:balance_exhausted:{day_key()}"
+
+
+# 进程内兜底：余额耗尽标记
+_local_exhausted: set[str] = set()
+
+
+def mark_balance_exhausted(client: Any | None = None) -> None:
+    """远端账户余额耗尽（403）→ 记当天标记，后续调用直接短路。
+
+    余额是账户级硬约束：当天再打远端只会重复报错，既浪费超时也不会有数据。
+    标记按日界自然过期（次日重新试探）。
+    """
+    key = _exhausted_key()
+    if client is None:
+        client = _get_client()
+    with _local_lock:
+        _local_exhausted.add(key)
+    if client is None:
+        return
+    try:
+        client.setex(key, 172800, "1")
+    except Exception as exc:
+        logger.info("variflight exhausted flag set failed: %s", exc)
+
+
+def balance_exhausted(client: Any | None = None) -> bool:
+    """今天是否已判定余额耗尽。
+
+    ``client`` 为 None 时只看进程内标记（不另建 Redis 连接）——
+    调用方若已有 client 就传进来，避免 Redis 不可用时重复尝试连接。
+    """
+    key = _exhausted_key()
+    with _local_lock:
+        if key in _local_exhausted:
+            return True
+    if client is None:
+        return False
+    try:
+        return bool(client.get(key))
+    except Exception:
+        return False
+
+
 def _get_client() -> Any | None:
     """取 Redis client（不可用返回 None）。"""
     try:
@@ -118,16 +172,23 @@ def allow_call(tool_name: str, client: Any | None = None) -> tuple[bool, str]:
 
     放行时**同时占用**额度（先占后查）—— 失败也占：否则远端持续报错时
     会无限重试，把余额打空。
+
+    余额耗尽（403 标记）与本地日限额返回同一个原因码，上层统一话术；
+    细节差异记在日志/观测里。
     """
     if tool_name in FREE_TOOLS:
         return True, ""
     limit = _max_calls()
     if limit <= 0:
         # 限额设为 0 = 完全关闭飞常准调用
-        return False, "variflight_quota_disabled"
+        return False, "variflight_quota_exhausted"
 
     if client is None:
         client = _get_client()
+
+    # 远端余额已耗尽 → 当天直接短路，不再请求远端
+    if balance_exhausted(client):
+        return False, "variflight_quota_exhausted"
 
     if client is None:
         # 无 Redis → 进程内计数
@@ -135,7 +196,7 @@ def allow_call(tool_name: str, client: Any | None = None) -> tuple[bool, str]:
         with _local_lock:
             used = _local_calls.get(key, 0)
             if used >= limit:
-                return False, "variflight_quota_exceeded"
+                return False, "variflight_quota_exhausted"
             _local_calls[key] = used + 1
         return True, ""
 
@@ -146,7 +207,7 @@ def allow_call(tool_name: str, client: Any | None = None) -> tuple[bool, str]:
         (used,) = pipe.execute()
         used = int(used or 0)
         if used >= limit:
-            return False, "variflight_quota_exceeded"
+            return False, "variflight_quota_exhausted"
         pipe = client.pipeline()
         pipe.incr(key)
         pipe.expire(key, 172800)
@@ -177,6 +238,7 @@ def snapshot(client: Any | None = None) -> dict[str, Any]:
         "limit": limit,
         "remaining": max(0, limit - used),
         "day": day_key(),
+        "balance_exhausted": balance_exhausted(client),
     }
 
 

@@ -98,6 +98,28 @@ def month_key(fmt: str = "%Y%m") -> str:
     return now().strftime(fmt)
 
 
+def quota_reset_at(kind: str = "quota_daily") -> str:
+    """额度恢复时刻（ISO8601，应用时区）。
+
+    - 日额度 / 航班额度 → 次日 00:00
+    - 月额度           → 下月 1 日 00:00
+    - 会话轮次         → 空串（不会自动恢复，需开新会话）
+    """
+    n = now()
+    if kind == "quota_monthly":
+        year, month = (n.year + 1, 1) if n.month == 12 else (n.year, n.month + 1)
+        reset = n.replace(
+            year=year, month=month, day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+    elif kind == "quota_session_turns":
+        return ""
+    else:
+        reset = (n + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+    return reset.isoformat()
+
+
 def to_app_tz(dt: datetime) -> datetime:
     """把任意 datetime 转到应用时区（naive 视为已是本地时间）。"""
     if dt.tzinfo is None:
