@@ -47,7 +47,7 @@ SHEET_CITIES = "城市清单"
 # 明确不导入的 sheet
 SHEETS_IGNORED = ("新建机场(80)",)
 
-DEFAULT_XLSX = Path(r"D:\Projects\中国民用运输机场_城市机场IATA汇总表.xlsx")
+DEFAULT_XLSX = Path("中国民用运输机场_城市机场IATA汇总表.xlsx")
 
 # 北京是特例：飞常准城市码 = BJS（≠ 机场码 PEK/PKX）
 BEIJING_CITY_CODE = "BJS"
@@ -337,7 +337,7 @@ def _dsn() -> str:
         import os
 
         return os.environ.get(
-            "DATABASE_URL", "postgresql://qa:qa123@127.0.0.1:5432/travel_qa"
+            "DATABASE_URL", "postgresql://qa:changeme@127.0.0.1:5432/travel_qa"
         )  # 本地兜底；生产必须由 DATABASE_URL 提供
 
 

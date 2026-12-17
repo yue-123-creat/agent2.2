@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -18,6 +20,51 @@ from app.persona_guard import (
 )
 
 TokenCallback = Callable[[str], Awaitable[None] | None]
+
+# 16日测试问题：流式按句缓冲的最小切分点与兜底长度（超长无标点时强制吐出）。
+_SENTENCE_END_RE = re.compile(r"([。！？!?；;\n])")
+_STREAM_HOLD_MAX = 160
+
+
+def _leak_guarded_stream(on_token: TokenCallback) -> TokenCallback:
+    """包一层流式过滤器：按句缓冲，句内命中内部字段名则丢弃该句，其余原样透传。
+
+    只在出口前做轻量清洗，不改变正常文本的流式节奏（句末即发）。
+    被丢弃的句子会由非流式终稿的出口清洗兜底，不会丢内容。
+    """
+    from app.travel.service import _has_internal_leak
+
+    buf = {"text": ""}
+
+    async def _emit(text: str) -> None:
+        maybe = on_token(text)
+        if inspect.isawaitable(maybe):
+            await maybe
+
+    async def _flush() -> None:
+        text = buf["text"]
+        while True:
+            m = _SENTENCE_END_RE.search(text)
+            if not m:
+                break
+            cut = m.end()
+            sentence, text = text[:cut], text[cut:]
+            if sentence.strip() and not _has_internal_leak(sentence):
+                await _emit(sentence)
+        if len(text) > _STREAM_HOLD_MAX:
+            head, text = text[: len(text) - _STREAM_HOLD_MAX], text[len(text) - _STREAM_HOLD_MAX:]
+            if head.strip() and not _has_internal_leak(head):
+                await _emit(head)
+        buf["text"] = text
+
+    async def _sink(delta: str) -> None:
+        if not delta:
+            return
+        buf["text"] += delta
+        await _flush()
+
+    return _sink
+
 
 CHAT_SYSTEM = (
     SAFETY_LEGAL_BASELINE
@@ -106,7 +153,9 @@ async def answer_chat(
                 user=user,
                 temperature=0.7,
                 max_tokens=max_tokens,
-                on_token=on_token,
+                # 16日测试问题：闲聊流式先按句缓冲，拦截内部字段名后再出，
+                # 避免 region_foods / spots名单 这类词边生成边漏给用户。
+                on_token=_leak_guarded_stream(on_token),
                 model=reply_model,
             )
         else:

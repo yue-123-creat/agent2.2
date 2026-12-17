@@ -96,12 +96,18 @@ class Database:
             "stm_state": row[4] or {},
         }
 
-    def get_stm_state(self, session_id: str) -> dict[str, Any]:
+    def get_stm_state(self, session_id: str, user_id: str | None = None) -> dict[str, Any]:
         with self.conn() as c:
-            row = c.execute(
-                "SELECT stm_state FROM sessions WHERE session_id=%s",
-                (session_id,),
-            ).fetchone()
+            if user_id is None:
+                row = c.execute(
+                    "SELECT stm_state FROM sessions WHERE session_id=%s",
+                    (session_id,),
+                ).fetchone()
+            else:
+                row = c.execute(
+                    "SELECT stm_state FROM sessions WHERE session_id=%s AND user_id=%s",
+                    (session_id, user_id),
+                ).fetchone()
         if not row:
             return {"messages": [], "summary": "", "slots": {}}
         state = row[0] or {}
@@ -139,12 +145,24 @@ class Database:
             c.execute("UPDATE sessions SET updated_at=NOW() WHERE session_id=%s", (session_id,))
             c.commit()
 
-    def list_messages(self, session_id: str) -> list[dict[str, Any]]:
+    def list_messages(self, session_id: str, user_id: str | None = None) -> list[dict[str, Any]]:
         with self.conn() as c:
-            rows = c.execute(
-                "SELECT role, content, meta, created_at FROM messages WHERE session_id=%s ORDER BY id",
-                (session_id,),
-            ).fetchall()
+            if user_id is None:
+                rows = c.execute(
+                    "SELECT role, content, meta, created_at FROM messages WHERE session_id=%s ORDER BY id",
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    """
+                    SELECT m.role, m.content, m.meta, m.created_at
+                    FROM messages m
+                    JOIN sessions s ON s.session_id = m.session_id
+                    WHERE m.session_id=%s AND s.user_id=%s
+                    ORDER BY m.id
+                    """,
+                    (session_id, user_id),
+                ).fetchall()
         return [
             {"role": r[0], "content": r[1], "meta": r[2], "created_at": r[3].isoformat()}
             for r in rows

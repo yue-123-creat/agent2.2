@@ -68,6 +68,7 @@ from app.graph.topic_gate import (
     prune_topic_slots,
     sanitize_contradictory_trip_slots,
     sanitize_slots_for_turn,
+    travel_context_for_turn,
     trip_slot_contradictions,
 )
 from app.memory.context import (
@@ -122,6 +123,9 @@ class Orchestrator:
         # 续办入口暂存：本轮失败时由 run() 补写 checkpoint（见 _persist_resumed_frame_after_failure）
         self._resumed_frame_entry: dict[str, Any] | None = None
         self._resumed_stm_slots: dict[str, Any] | None = None
+        # 16日测试问题：后台摘要任务按会话串行（各会话独立队列），
+        # 防止多个摘要并发后旧结果覆盖新摘要。
+        self._summary_locks: dict[str, asyncio.Lock] = {}
 
     def _build_graph(self):
         g = StateGraph(GraphState)
@@ -261,6 +265,7 @@ class Orchestrator:
             if k in {
                 "origin", "destination", "city", "waypoints", "trip_legs",
                 "trip_days", "spot", "play_nodes", "task_goal", "task_type",
+                "day_focus", "day_scope_mode",
             }
         }
         frame.subject = str(frame.slots.get("destination") or frame.slots.get("city") or "")
@@ -352,6 +357,40 @@ class Orchestrator:
             self._status_sink = None
         return result  # type: ignore
 
+    async def _lookup_itinerary_day(
+        self, state: GraphState, day_focus: int
+    ) -> str:
+        """从 Postgres messages 表回查最近一条含「第N天」的助手攻略原文。
+
+        严格按 (session_id, user_id) 读取，防跨会话/跨用户。失败一律返回空串。
+        """
+        session_id = str(state.get("session_id") or "")
+        user_id = str(state.get("user_id") or "")
+        if not session_id or not user_id:
+            return ""
+        try:
+            from app.db import Database
+            from app.memory.message import MessageHistory
+
+            rows = await asyncio.to_thread(
+                MessageHistory(Database(self.settings)).read,
+                session_id,
+                user_id,
+            )
+        except Exception as e:
+            logger.warning("day anchor lookup failed session=%s: %s", session_id, e)
+            return ""
+        from app.travel.service import _day_sections
+
+        for row in reversed(list(rows or [])):
+            if str((row or {}).get("role") or "") != "assistant":
+                continue
+            sections = _day_sections(str((row or {}).get("content") or ""))
+            seg = sections.get(day_focus)
+            if seg:
+                return seg
+        return ""
+
     async def _ingest_route(self, state: GraphState) -> dict[str, Any]:
         tags = list(state.get("abnormal_tags") or [])
         breakdown = list(state.get("llm_call_breakdown") or [])
@@ -362,6 +401,17 @@ class Orchestrator:
         slots = dict(state.get("stm_slots") or {})
         history = self._stm_window(state)
         raw_message = str(state.get("message") or "")
+        # day_focus/day_scope_mode 只服务「第N天」那一轮：本轮没有再提第N天就清掉，
+        # 否则会污染之后完全无关的攻略问题（比如换个城市重开）。
+        from app.graph.task_frame import is_day_followup
+
+        if not is_day_followup(raw_message):
+            slots.pop("day_focus", None)
+            slots.pop("day_scope_mode", None)
+            _frame = slots.get("task_frame")
+            if isinstance(_frame, dict) and isinstance(_frame.get("slots"), dict):
+                _frame["slots"].pop("day_focus", None)
+                _frame["slots"].pop("day_scope_mode", None)
         # 错别字：封闭词典内同音唯一纠正（红桥→虹桥）。
         # 只用于本轮理解；用户原话仍进 STM，答复里回显确认。
         typo_ambiguous: list[tuple[str, tuple[str, ...]]] = []
@@ -583,6 +633,14 @@ class Orchestrator:
                 "tokens_out": tokens_out,
                 "abnormal_tags": tags,
                 "clarify_only": False,
+                # 16日测试问题：规则短路（招呼/天气）直接返回时，上一轮的
+                # llm_tasks / tool_marks / caps / cap_id 会作为 LangGraph channel
+                # 跨轮残留，本轮分诊又拿旧任务当主任务（「你好」被上一轮的
+                # cap_airport_static 拉去追问机场）。短路轮显式清空这些路由中间态。
+                "llm_tasks": None,
+                "tool_marks": None,
+                "caps": [],
+                "cap_id": None,
             }
 
         # P1：Capability Registry 优先 —— 确定性规则先过，命中即锁定 cap_id；
@@ -827,6 +885,19 @@ class Orchestrator:
 
         # 行程角色槽自洽：矛盾则带错误标签重试 Ingest 一次，仍失败则规则修复
         slots_patch = drop_empty_patch_values(slots_patch)
+        # 语义短语槽落地：LLM 只摘原话短语，日期/天数/景点/抽象地理特征由代码
+        # 计算、查词典、消歧。短语键解析后不落槽，只留规范值。
+        if not identity and not tech_probe and slots_patch:
+            from app.graph.slot_resolve import resolve_semantic_slots
+
+            slots_patch, _slot_tags = resolve_semantic_slots(
+                slots_patch, raw_message, base_slots=slots
+            )
+            slots_patch = drop_empty_patch_values(slots_patch)
+            tags = list(tags)
+            for _t in _slot_tags:
+                if _t not in tags:
+                    tags.append(_t)
         if not identity and not tech_probe and route in {"travel", "aviation", "mixed"}:
             preview = apply_slots_patch(dict(slots), slots_patch)
             preview = coerce_airport_slots(preview)
@@ -1092,7 +1163,15 @@ class Orchestrator:
                 # ⚠️ 只在**明确点名**机场时才强制：「西宁附近有什么好吃的」
                 # 只给了城市名，靠城市名匹配到的西宁曹家堡机场离市区 25 公里，
                 # 不是用户说的圆心 —— 那种情况该由 travel 按城市回答。
-                if anchor.type == "airport" and anchor.explicit and direction == "attribute":
+                if (
+                    anchor.type == "airport"
+                    and anchor.explicit
+                    and direction == "attribute"
+                    and "cap_poi_route" not in caps
+                ):
+                    # 例外：A→B 两点路径（「双流机场怎么去天府机场」）虽然锚点是机场，
+                    # 但问的是「怎么走」，归 travel 路径规划；aviation 子 agent 只查
+                    # 机场静态/周边配套，没有算路能力。
                     if route != "aviation":
                         tags.append("route_forced_by_anchor")
                         route = "aviation"
@@ -1137,6 +1216,11 @@ class Orchestrator:
             "direction": direction,
             "anchor": out_anchor,
             "facts": dict(facts_box) or None,
+            # 本轮能力清单显式写入 state：LangGraph channel 会跨轮保留旧值，
+            # 不写就会让上一轮的 cap 残留到本轮（prune_topic_slots 拿旧 caps
+            # 清槽、续办帧按旧域判断）。与短路出口的清空保持同一约定。
+            "cap_id": cap_id,
+            "caps": list(caps),
         }
         # 分诊 LLM 给的任务列表（已校验：cap 枚举 / allowlist / 数量；主次由代码锁死）。
         # 跨节点经 state 传给 dispatch，dispatch 再按它决定任务次序与主任务。
@@ -1172,12 +1256,40 @@ class Orchestrator:
         if _light_route and float(confidence or 0) < self.settings.route_confidence_threshold:
             confidence = max(float(confidence or 0), 0.75)
             out["route_confidence"] = confidence
+        # 规则已判出强业务能力（如「从成都到青海湖怎么走」→ cap_poi_route 90 分）时，
+        # Ingest LLM 的低置信 route=chat 不能把这一轮拦成通用澄清：
+        # 规则是确定性的，LLM 只是补充。能力本身决定归属，低置信只作观测。
+        # 但只在该能力的必需槽已齐时才豁免：缺槽（「机场停车多少钱」没说是哪个
+        # 机场）仍要走澄清，由分诊追问缺的槽位。
+        _strong_rule_cap = next(
+            (c for c in caps if c not in ("cap_chat", "cap_datetime", "cap_clarify")),
+            "",
+        )
+        if _strong_rule_cap and confidence < self.settings.route_confidence_threshold:
+            from app.graph.triage import _args_for, _slots_ok
+
+            # 与分诊同一条抽槽入口：问句里的「从A到B」也算已给槽位。
+            _rule_args = _args_for(_strong_rule_cap, raw_message, slots, history=history)
+            _rule_missing = _slots_ok(
+                {**slots, **_rule_args, "query": raw_message}, _strong_rule_cap
+            )
+            if not _rule_missing:
+                confidence = max(float(confidence or 0), 0.75)
+                out["route_confidence"] = confidence
+                if "route_low_confidence_overridden" not in tags:
+                    tags.append("route_low_confidence_overridden")
+                if route != "travel" and _strong_rule_cap.startswith(("cap_poi_", "cap_travel_")):
+                    route = "travel"
+                    out["route"] = route
+            else:
+                _strong_rule_cap = ""
         # 身份问不做低置信澄清（否则又拦在自我介绍前）；
         # 闲聊兜底也不拦：chat 支线本身就是灰区的合适去处。
         if (
             confidence < self.settings.route_confidence_threshold
             and not is_identity_or_capability_query(raw_message)
             and not _light_route
+            and not _strong_rule_cap
             and "chat_fallback_from_zero_hit" not in tags
         ):
             if "route_low_confidence" not in tags:
@@ -1854,6 +1966,24 @@ class Orchestrator:
         summary = state.get("stm_summary") or ""
         ltm = state.get("ltm_context") or []
         slots = dict(state.get("stm_slots") or {})
+        # C 方案兜底：第N天轮且帧内没有该天数据时，从 messages 表回查最近一版攻略。
+        # 只在 day_focus 轮触发，普通轮零 DB 开销。
+        try:
+            _df = int(slots.get("day_focus") or 0)
+        except (TypeError, ValueError):
+            _df = 0
+        if _df >= 1:
+            from app.travel.service import _frame_itinerary_days, _day_sections
+
+            _days_box = _frame_itinerary_days(slots)
+            if str(_df) not in _days_box:
+                _anchor = await self._lookup_itinerary_day(state, _df)
+                if _anchor:
+                    slots["itinerary_days"] = {
+                        **{k: v for k, v in _days_box.items()},
+                        str(_df): {"text": _anchor},
+                    }
+                    tags.append("day_anchor_from_message_history")
         # 系统事实（日期/星期等）由路由层算好放在 state.facts：
         # 只作上下文注入，不替代答案；跨轮不保留（每轮重新计算）。
         _facts = state.get("facts")
@@ -2025,7 +2155,17 @@ class Orchestrator:
         _keep_pending = bool(slots.get("task_frame")) or isinstance(
             state.get("pending_task_entry"), dict
         )
-        if route == "chat":
+        # 夸奖/感谢/确认轮：用户在回应上一轮成果，不是换话题。
+        # 此时只要有在办帧，就保留城市/目的地等主题槽，避免「你安排的好好啊」
+        # 把行程上下文清空、下一轮「第二天去哪」失去锚点。
+        _praise_keep = False
+        if _keep_pending:
+            from app.graph.capabilities import _PRAISE_CUE_RE
+
+            _praise_keep = bool(_PRAISE_CUE_RE.search(raw_message or ""))
+        if not _praise_keep and (
+            route == "chat" or not travel_context_for_turn(raw_message, slots, history)
+        ):
             _pruned = prune_topic_slots(slots, caps=caps, keep_pending=_keep_pending)
             if _pruned != slots:
                 _dropped = sorted(k for k in set(slots) - set(_pruned))
@@ -2182,13 +2322,25 @@ class Orchestrator:
                     breakdown.append("triage_slot_extractor")
 
         # 多任务分诊（P3）有时走的是分别几个阶段：任务列表来自 Ingest 节点（经 state 传入）。
+        # route=chat 是本轮路由层的权威结论：只要确定性规则没判出强业务能力，
+        # 分诊就锁死 cap_chat（含招呼短路、零命中兜底、身份/技术婉拒），
+        # 不再让 preferred_cap / llm_tasks / 旧帧把闲聊重判成业务。
+        # 规则确实判出业务能力时则不锁，避免 Ingest LLM 一次误判吞掉真实业务问句。
+        from app.graph.capabilities import match_capabilities_by_clause
+
+        _chat_authoritative = route == "chat" and not [
+            c
+            for c in match_capabilities_by_clause(
+                raw_message, slots=slots, history=history
+            )
+            if c not in ("cap_chat", "cap_datetime", "cap_clarify")
+        ]
         _force_caps: list[str] = []
-        if "travel_light_route" in tags:
+        if _chat_authoritative:
+            _force_caps = ["cap_chat"]
+        elif "travel_light_route" in tags:
             # 路由层已定案：轻量 travel 兜底，别让分诊再把它判回 cap_datetime。
             _force_caps = ["cap_travel_guide"]
-        elif "chat_fallback_from_zero_hit" in tags:
-            # 路由层已定案：零命中且无业务锚点 → 闲聊由 chat 支线接管。
-            _force_caps = ["cap_chat"]
         ticket = build_triage_ticket(
             raw_message,
             slots=slots,
@@ -2196,6 +2348,7 @@ class Orchestrator:
             preferred_cap=preferred_cap,
             llm_tasks=list(state.get("llm_tasks") or []) or None,
             force_caps=_force_caps or None,
+            route=route,
         )
         # 多任务缺槽的最后一道确定性回退：问句里点名的机场/城市直接补进槽位再分诊一次。
         if any(t.missing_slots for t in ticket.tasks):
@@ -2215,7 +2368,15 @@ class Orchestrator:
                             slots["city"] = str(row["city"])
                             break
                 ticket = build_triage_ticket(
-                    raw_message, slots=slots, history=history, preferred_cap=preferred_cap
+                    raw_message,
+                    slots=slots,
+                    history=history,
+                    preferred_cap=preferred_cap,
+                    # 16日测试问题：补槽重试必须沿用 force_caps 与 route
+                    # （招呼/零命中已定案的能力），否则「你好」在补到机场码后
+                    # 又被重判回机场任务、丢掉 chat。
+                    force_caps=_force_caps or None,
+                    route=route,
                 )
         if pending_frame is not None:
             original_query = str(pending_frame.context.get("original_query") or raw_message)
@@ -2383,7 +2544,9 @@ class Orchestrator:
                 weather_result = await asyncio.to_thread(run_weather_query, city=city)
                 answer = str(weather_result.get("reply") or "")
                 if not answer and weather_result.get("ok"):
-                    answer = str(weather_result.get("summary") or weather_result.get("text") or weather_result)
+                    from app.tools.weather import format_weather_reply
+
+                    answer = format_weather_reply(weather_result)
                 if not weather_result.get("ok") and not answer:
                     answer = WEATHER_UNAVAILABLE_REPLY
                 flags = ["weather_tool_direct"]
@@ -2412,8 +2575,15 @@ class Orchestrator:
             # 行程 / 路径 / 咨询 三个 agent，且路径任务不必再解析问句。
             branch_slots = dict(slots)
             branch_slots["cap_id"] = task.cap_id
+            # 本轮问句里解析出的起终点/锚点必须覆盖 STM 旧值：
+            # 「浦东机场T2怎么去虹桥机场」不能被上一轮的「双流→天府」顶掉。
+            _turn_scoped_keys = {"origin_poi", "destination_poi", "nearby_anchor"}
             for _k, _v in (task.args or {}).items():
-                if _k != "query" and _v not in (None, "", [], {}):
+                if _k == "query" or _v in (None, "", [], {}):
+                    continue
+                if _k in _turn_scoped_keys:
+                    branch_slots[_k] = _v
+                else:
                     branch_slots.setdefault(_k, _v)
             br, imgs, tgs, bkd, lc = await self._run_branch(
                 route=r,
@@ -2449,6 +2619,19 @@ class Orchestrator:
                     branch_results[k] = v
             if imgs:
                 reply_images.extend(imgs)
+        # 支线写回的槽位（路径 agent 的起终点等）落进 STM，
+        # 供下一轮方式追问（「可以坐地铁吗」）沿用同一对 A→B。
+        for _task, br, _imgs in results:
+            for _v in (br or {}).values():
+                if not isinstance(_v, dict):
+                    continue
+                _patch = _v.get("slots_patch")
+                if isinstance(_patch, dict) and _patch:
+                    for _k, _val in _patch.items():
+                        if _k.startswith("$"):
+                            continue
+                        if _val not in (None, "", [], {}):
+                            slots[_k] = _val
 
         # 重要辅助任务缺槽 → 代码模板附注（不追问、不阻断主答案）
         if ticket.degrade_notes:
@@ -2548,6 +2731,39 @@ class Orchestrator:
                 for k, v in slots.items()
                 if k not in {"task_frame", "pending_cap_id", "pending_missing_slots"}
             }
+            # 逐日结构落帧：第N天追问隔多轮也能取到原第N天文本，不依赖 6 轮窗口。
+            from app.travel.service import _day_sections
+
+            _travel_answer = ""
+            for _task, br, _imgs in results:
+                tr = (br or {}).get("travel") if isinstance(br, dict) else None
+                if isinstance(tr, dict) and str(tr.get("answer") or "").strip():
+                    _travel_answer = str(tr.get("answer") or "")
+            if _travel_answer:
+                _sections = _day_sections(_travel_answer)
+                if _sections:
+                    _prior_days = {}
+                    _frame_raw = slots.get("task_frame")
+                    if isinstance(_frame_raw, dict) and isinstance(_frame_raw.get("slots"), dict):
+                        _prior_days = dict(_frame_raw["slots"].get("itinerary_days") or {})
+                    _day_focus_now = 0
+                    try:
+                        _day_focus_now = int(slots.get("day_focus") or 0)
+                    except (TypeError, ValueError):
+                        _day_focus_now = 0
+                    if _day_focus_now >= 1:
+                        # 定向轮只更新那一天，其余天保留旧值。
+                        _merged_days = dict(_prior_days)
+                        _seg = _sections.get(_day_focus_now)
+                        if _seg:
+                            _merged_days[str(_day_focus_now)] = {"text": _seg}
+                        _sections = _merged_days
+                    else:
+                        _sections = {
+                            str(n): {"text": t} for n, t in _sections.items()
+                        }
+                    guide_slots["itinerary_days"] = _sections
+                    branch_patch["itinerary_days"] = _sections
             if (
                 slots.get("task_type") == TASK_TRAVEL_GUIDE
                 or guide_slots.get("destination")
@@ -2583,11 +2799,46 @@ class Orchestrator:
         old_summary: str,
         max_chars: int,
     ) -> None:
-        """溢出摘要后台计算，写回 checkpoint；不挡本轮回包。"""
+        """溢出摘要后台计算，写回 checkpoint；不挡本轮回包。
+
+        16日测试问题：多个后台摘要任务会并发跑，先发后到的旧结果会覆盖新摘要
+        （实测同一会话摘要值在大兴/成都两个主题之间来回跳）。按会话加锁串行，
+        并在锁内读取**当前**摘要作为压缩基底，避免用排期时的旧值。
+        """
+        lock = self._summary_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            await self._summarize_overflow_locked(
+                session_id=session_id,
+                overflow=overflow,
+                old_summary=old_summary,
+                max_chars=max_chars,
+            )
+
+    async def _summarize_overflow_locked(
+        self,
+        *,
+        session_id: str,
+        overflow: list[dict[str, str]],
+        old_summary: str,
+        max_chars: int,
+    ) -> None:
         try:
+            config = self._thread_config(session_id)
+            # 锁内取最新摘要：上一个摘要任务可能已写回。
+            try:
+                current = await self.graph.aget_state(config)
+                base_summary = str(
+                    ((current.values or {}) if current is not None else {}).get(
+                        "stm_summary"
+                    )
+                    or ""
+                )
+            except Exception:
+                base_summary = old_summary or ""
+            base_summary = base_summary or old_summary or ""
             old_block = format_messages_for_summary(overflow)
             user = (
-                f"旧摘要：\n{(old_summary or '（无）').strip()}\n\n"
+                f"旧摘要：\n{(base_summary or '（无）').strip()}\n\n"
                 f"待压缩的旧对话：\n{old_block}\n\n"
                 f"请输出更新后的会话摘要，尽量不超过 {max_chars} 字。"
             )
@@ -2600,11 +2851,8 @@ class Orchestrator:
                 # 摘要走 flash（与 Ingest 同档），勿回落到主答 plus
                 model=self.settings.qwen_ingest_model or "qwen-flash",
             )
-            new_summary = clamp_summary(content, max_chars) or old_summary
-            await self.graph.aupdate_state(
-                self._thread_config(session_id),
-                {"stm_summary": new_summary},
-            )
+            new_summary = clamp_summary(content, max_chars) or base_summary
+            await self.graph.aupdate_state(config, {"stm_summary": new_summary})
         except Exception as e:
             logger.warning("stm summary background failed session=%s: %s", session_id, e)
 
@@ -2813,6 +3061,11 @@ class Orchestrator:
                 allowed = {route}
                 if _primary_cap:
                     allowed.add(infer_domain(_primary_cap))
+                    # 16日测试问题：cap_chat 的支线键是 chat，route 可能仍是
+                    # travel/aviation（零命中兜底）。不放行会把 chat 已答出的
+                    # 内容丢掉，换成通用澄清。
+                    if _primary_cap == "cap_chat":
+                        allowed.add("chat")
                 raw = next(
                     (
                         v.get("answer")
@@ -2872,6 +3125,22 @@ class Orchestrator:
                 for br in branches.values()
                 if isinstance(br, dict)
             )
+            # 长文本攻略：verify 会把整篇改写一轮（数秒到数十秒），
+            # 在 30s 产品截止下得不偿失；正文已由出口校验/补天兜底。
+            long_travel_guide = route == "travel" and (
+                len(answer or "") > 900
+                or any(
+                    any(
+                        f in list((br or {}).get("domain_flags") or [])
+                        for f in (
+                            "travel_reply_skipped_draft_rewrite",
+                            "travel_reply_draft_polished",
+                        )
+                    )
+                    for br in branches.values()
+                    if isinstance(br, dict)
+                )
+            )
             if already_streamed:
                 if "answer_verify_skip_streamed" not in tags:
                     tags.append("answer_verify_skip_streamed")
@@ -2886,6 +3155,9 @@ class Orchestrator:
             elif transfer_risk_answer:
                 if "answer_verify_skip_transfer_risk" not in tags:
                     tags.append("answer_verify_skip_transfer_risk")
+            elif long_travel_guide:
+                if "answer_verify_skip_travel_guide" not in tags:
+                    tags.append("answer_verify_skip_travel_guide")
             elif should_run_answer_verify(
                 route=str(route or "chat"),
                 query=raw_q,
@@ -2961,24 +3233,32 @@ class Orchestrator:
                 tags.append("typo_confirmed_echo")
 
         # 机场指引 offer（模板，不让模型自由编）：只有机场码已知时才问，不按城市猜。
-        _offer_code = str((state.get("stm_slots") or {}).get("airport_code") or "").strip().upper()
+        # 16日测试问题：机场码可能只是上一轮 STM 残留（本轮纯景点咨询也带着它），
+        # 必须在「本轮问句或本轮分诊结果」里确实涉及机场时才 offer，且语句要通顺。
+        _offer_slots = state.get("stm_slots") if isinstance(state.get("stm_slots"), dict) else {}
+        _offer_code = str(_offer_slots.get("airport_code") or "").strip().upper()
         _offer_primary = str(
             (state.get("triage_ticket") or {}).get("primary") or state.get("cap_id") or ""
+        )
+        _offer_msg = str(state.get("message") or state.get("normalized_query") or "")
+        _offer_this_turn = bool(
+            _offer_primary.startswith("cap_airport")
+            or _offer_primary.startswith("cap_flight")
+            or re.search(r"(?:机场|航站楼|航班|登机|值机|安检|转机)", _offer_msg)
         )
         if (
             _offer_code
             and len(_offer_code) == 3
             and _offer_code.isalpha()
+            and _offer_this_turn
             and _offer_primary not in ("cap_airport_static", "cap_airport_nearby")
             and "需要我帮你看" not in answer
             and not state.get("clarify_only")
         ):
             from app.aviation.service import _airport_label
 
-            _offer_name = _airport_label(
-                _offer_code, state.get("stm_slots") if isinstance(state.get("stm_slots"), dict) else None
-            )
-            answer = answer.rstrip() + f"\n\n需要我帮你看{_offer_name}的机场指引吗？"
+            _offer_name = _airport_label(_offer_code, _offer_slots)
+            answer = answer.rstrip() + f"\n\n需要我顺便看一下{_offer_name}的机场指引吗？"
             tags.append("proactive_offer_airport")
 
         prior_frame_raw = (state.get("stm_slots") or {}).get("task_frame")
@@ -2994,6 +3274,23 @@ class Orchestrator:
                 tags.append("task_frame_reset")
 
         prior = list(state.get("stm_messages") or [])
+        # travel 已口语化；仍轻量去 MD。图片走 reply_images，不塞进正文
+        # 16日测试问题：travel 只在出口做一次清洗（不再加中间校验层）：
+        # 去掉内部字段名/库表名，清洗结果就是终稿（此处之后不再有校验/重写）。
+        # 放在写 STM 之前，避免未清洗正文污染下一轮上下文。
+        _travel_branch_flags: list[str] = []
+        for _br in (state.get("branch_results") or {}).values():
+            if isinstance(_br, dict):
+                _travel_branch_flags.extend(str(f) for f in (_br.get("domain_flags") or []))
+        _is_travel_answer = str(state.get("route") or "") == "travel" or any(
+            f == "travel" or f.startswith("travel_") or f.startswith("kb:")
+            for f in _travel_branch_flags
+        )
+        if _is_travel_answer:
+            from app.travel.service import _clean_internal_markers
+
+            answer = _clean_internal_markers(answer) or answer
+
         # 实时拒答：仍回用户并由 db.add_message 落库；不写入 stm_messages，避免污染下轮 Ingest
         skip_stm = "skip_stm_messages" in tags or any(
             "skip_stm_messages"
@@ -3020,7 +3317,6 @@ class Orchestrator:
                 session_id=str(state.get("session_id") or ""),
             )
 
-        # travel 已口语化；仍轻量去 MD。图片走 reply_images，不塞进正文
         images = list(state.get("reply_images") or [])
         if not images:
             for br in (state.get("branch_results") or {}).values():

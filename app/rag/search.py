@@ -513,6 +513,14 @@ def search_aviation_rag(
         topics=topics,
         settings=settings,
     )
+    # 16日测试问题：直接以 GEN 检索（未点名机场的安检/携带问句）时，
+    # 命中的就是全国通用规则，必须打 general_rule 标记，
+    # 否则下层会当成「本机场无资料」再走安抚路径。
+    if str(airport_code or "").strip().upper() == GENERAL_AIRPORT_CODE and res.hits:
+        res.general_rule = True
+        if not res.general_topic and topics:
+            res.general_topic = str(topics[0]).strip().lower()
+        return res
     if res.hits:
         return res
 

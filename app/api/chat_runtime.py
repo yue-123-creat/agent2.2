@@ -363,6 +363,8 @@ async def iter_chat_sse(c: AppContainer, body: ChatRequest, uid: str) -> AsyncIt
     )
 
     # 非 travel 真流式：补推块；travel 已推过则不再重复全文
+    # 16日测试问题：travel 证据带内部标记时会抑制流式（先清洗再出），
+    # 这种轮次 streamed_any 为假，必须整段补推清洗后的终稿，否则前端拿不到正文。
     if not streamed_any:
         for chunk in iter_plain_chunks(resp.answer, size=28):
             yield _sse("token", {"text": chunk})

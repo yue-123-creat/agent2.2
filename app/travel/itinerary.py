@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import time
 from collections import Counter, defaultdict
 from typing import Any
 
@@ -13,6 +15,8 @@ from app.tools.broker import ToolBroker, build_broker
 from app.tools.city_info import get_city_info
 from app.tools.registry import SpotIndex, ToolContext, openai_tools
 from app.tools.weather import WEATHER_UNAVAILABLE_REPLY
+
+logger = logging.getLogger(__name__)
 
 
 def _soft_deadline_sec() -> float:
@@ -65,8 +69,8 @@ _ITINERARY_BASE = """【角色】
 你是航途小程序出行助手「途途」，覆盖景点推荐、行程规划、交通衔接与玩法咨询，满足用户旅行出行相关需求。本轮负责行程草案。
 
 【规则·共用】
-1. 只用 spots 名单内景点，禁止编造；名单里标注来源 world_kb 的点是千问提名、高德已核实（或海外知识），可正常推荐，但不得再自行添加名单外景点。
-2. 缺票价/开放时间写「以现场为准」或「未知」；禁坐标；距离时间用「大约」。
+1. 只用【候选景点】里的景点，禁止编造；标注来源为知识库核验的点可正常推荐，但不得再自行添加名单外景点。
+2. 缺票价/开放时间就不写该项（不要留「以现场为准」占位句）；禁坐标；距离时间用「大约」。
 
 【天气工具 weather_query】
 1. 按需调用：只有当用户明确问天气，或询问爬山/户外是否合适、穿搭建议、带伞等受天气影响的问题，或需要按天气排户外/室内时，才调用 weather_query。
@@ -76,7 +80,7 @@ _ITINERARY_BASE = """【角色】
 
 【日期工具 resolve_travel_date】
 1. 用户只说了月日 / 节日名 / 「下周六」「3天后」等相对表达时，必须调用 resolve_travel_date 拿到**绝对日期与星期几**再写正文，禁止自行假设年份或日期。
-2. 景点的开放信息带星期限定（如「周二-周日 08:30-17:00」「周一不开放」）时，只有落到具体日期的星期才能判断那天开不开 —— 不知道星期就写「以现场为准」，禁止编造开闭馆。
+2. 景点的开放信息带星期限定（如「周二-周日 08:30-17:00」「周一不开放」）时，只有落到具体日期的星期才能判断那天开不开 —— 不知道星期就不写开放判断，禁止编造开闭馆。
 3. 工具返回 day_type=holiday 时，当天是法定节假日（景区可能调整开放，客流大）；day_type=makeup_workday 时当天虽是周末但要上班，按工作日安排。
 4. 用户明确问「今天几号 / 明天周几 / 是不是节假日」时，调用 get_current_datetime 或 resolve_travel_date，禁止凭记忆硬编码日期。
 """
@@ -93,7 +97,7 @@ _ITINERARY_DAY = """【任务】
 严格四段（缺内容写「暂无」），勿加其它大标题；段内多行，段与段之间空一行：
 【上午】景点名 + 一句亮点
 【下午】景点名 + 一句亮点
-【交通】A→B：大约多久、大约多远（无坐标时写「以现场交通为准」）
+【交通】A→B：大约多久、大约多远（无坐标时只写定性表述）
 【注意】…（天气、票价/开放未知、美食等）
 
 【写作模板】
@@ -102,11 +106,11 @@ _ITINERARY_DAY = """【任务】
 """
 
 _ITINERARY_MULTI = """【任务】
-依据 spots、region_foods 与用户问题，写多日行程草案。
+依据【候选景点】、【当地美食参考】与用户问题，写多日行程草案。
 
 【规则·多日】
-1. 目的地以 query / place 为准：点名单城则锁定；仅多城/环线可跨城，同日近程。
-2. 天数按 trip_days。
+1. 目的地以用户问题 / 指定地点为准：点名单城则锁定；仅多城/环线可跨城，同日近程。
+2. 天数按出行天数。
 3. 工具合计≤5：勿调 nearby / 重复 get_city_info；snapshot≤2；同城才 route；跨城写高铁/汽车以当天为准；weather_query 按天气规则按需调用（每城最多 1 次）。
 
 【输出】
@@ -129,8 +133,8 @@ _ITINERARY_MULTI = """【任务】
 【写作模板】
 - 每天 ≤200 字（上限，不是目标；内容少就写短）；景点名直接写，不要重复罗列景点清单。
 - 简介格式固定为「一句定位 + 一处亮点 + 一处实用提示」，不要堆标签。
-- 开放时间/票价未知时统一写「以现场为准」；跨城交通写「高铁/飞机约需半天，以当天为准」。
-- 无坐标/无ID时，城际与市内交通只写定性表述（如「地铁换乘约 30 分钟内，以换乘案内为准」），
+- 开放时间/票价未知时不写该项；跨城交通只写「高铁/飞机，约需半天」这类定性表述。
+- 无坐标/无ID时，城际与市内交通只写定性表述（如「地铁换乘约 30 分钟内」），
   禁止写「约X公里」「X分钟」占位符，也禁止提 ID、工具预算、字段名等内部信息。
 - 海外目的地一律不编造精确距离、票价、开放时间。
 """
@@ -167,11 +171,29 @@ def _city_of(item: dict[str, Any]) -> str:
     return str(item.get("city_norm") or item.get("city") or "").strip()
 
 
+def _rank_by_preferred_tags(
+    items: list[dict[str, Any]],
+    preferred_tags: list[str] | None,
+) -> list[dict[str, Any]]:
+    """按偏好标签稳定排序（只加分不淘汰）：命中多的靠前。"""
+    tags = [str(t) for t in (preferred_tags or []) if str(t).strip()]
+    if not tags or not items:
+        return items
+    tag_set = set(tags)
+
+    def hits(row: dict[str, Any]) -> int:
+        have = {str(t) for t in (row.get("tags") or []) if str(t).strip()}
+        return len(have & tag_set)
+
+    return sorted(items, key=lambda r: -hits(r))
+
+
 def select_same_city_spots(
     attractions: list[dict[str, Any]],
     *,
     preferred_city: str = "",
     limit: int = 5,
+    preferred_tags: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
     notes: list[str] = []
     ready: list[dict[str, Any]] = []
@@ -197,6 +219,7 @@ def select_same_city_spots(
     for x in ready:
         if _city_of(x) != city:
             notes.append(f"{x.get('name')}：不在{city}，未纳入同一天行程")
+    same = _rank_by_preferred_tags(same, preferred_tags)
     return city, same[:limit], notes
 
 
@@ -205,6 +228,7 @@ def select_multi_place_spots(
     *,
     limit: int = 10,
     per_city: int = 3,
+    preferred_tags: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
     """Cross-city candidate pool: diversify by city; prefer rows with coords."""
     notes: list[str] = []
@@ -228,6 +252,9 @@ def select_multi_place_spots(
 
     picked: list[dict[str, Any]] = []
     city_order = sorted(by_city.keys(), key=lambda c: (-len(by_city[c]), c))
+    # 城内先按偏好标签排序（只加分不淘汰），再做跨城轮转。
+    for c in city_order:
+        by_city[c] = _rank_by_preferred_tags(by_city[c], preferred_tags)
     counts = {c: 0 for c in city_order}
     while len(picked) < limit and city_order:
         progressed = False
@@ -374,20 +401,36 @@ async def plan_structured_itinerary(
     qwen: QwenClient,
     *,
     preferred_city: str = "",
+    preferred_tags: list[str] | None = None,
     prefetched: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[str], str]:
     city, spots, notes = select_same_city_spots(
-        attractions, preferred_city=preferred_city, limit=5
+        attractions,
+        preferred_city=preferred_city,
+        limit=5,
+        preferred_tags=preferred_tags,
     )
     if len(spots) < 1:
         return "", [], notes or ["没有同城且能定位的景点，无法生成行程"], city
 
     weather_tags, route_tags, skip_weather = _prefetched_bits(prefetched)
     tool_ctx = ToolContext(spots=_spot_index_from_spots(spots))
-    tools = select_itinerary_tools(multi_day=False, skip_weather=skip_weather)
-    broker = build_broker(ctx=tool_ctx, names=itinerary_tool_names(multi_day=False, skip_weather=skip_weather))
+    # 预取已给天气+路线：不再开工具轮，一次成文（最坏的「工具轮 + 成文」两次 LLM 省掉）。
+    prefetch_ready = bool(skip_weather and route_tags)
+    tools = (
+        []
+        if prefetch_ready
+        else select_itinerary_tools(multi_day=False, skip_weather=skip_weather)
+    )
+    broker = build_broker(
+        ctx=tool_ctx,
+        names=itinerary_tool_names(multi_day=False, skip_weather=skip_weather),
+        timeout_cap_sec=6.0,
+    )
     # 天气已由 Python 预取：少一轮工具往返；否则仍允许 2 轮按需查天气
     max_rounds = 1 if skip_weather else 2
+    if prefetch_ready:
+        max_rounds = 0
     max_calls = 3 if skip_weather else 5
     reminder = (
         "只用【上午】【下午】【交通】【注意】；不要写坐标；"
@@ -395,8 +438,8 @@ async def plan_structured_itinerary(
     )
     if skip_weather:
         reminder += (
-            "conclusions.weather 已给出，禁止再调 weather_query；"
-            "有 conclusions.routes 时优先采用，仅缺边再 amap_route。"
+            "已核实天气已给出，禁止再调 weather_query；"
+            "已核实交通路线优先采用，仅缺边再 amap_route。"
         )
     else:
         reminder += "按需 weather_query 后再排室内/户外。"
@@ -404,10 +447,11 @@ async def plan_structured_itinerary(
     payload: dict[str, Any] = {
         "query": query,
         "city": city,
-        "spots": public_cards(spots),
-        "gate_notes": notes,
-        "output_reminder": reminder,
-        "tool_budget": {
+        # 16日测试问题：交付给模型的键名用中文业务名，避免内部字段名被模型照抄进回答。
+        "候选景点": public_cards(spots),
+        "补充说明": notes,
+        "输出要求": reminder,
+        "工具预算": {
             "max_calls": max_calls,
             "snapshot_max": 2,
             "nearby_max": 1,
@@ -416,7 +460,7 @@ async def plan_structured_itinerary(
         },
     }
     if weather_tags or route_tags:
-        payload["conclusions"] = {
+        payload["已核实结论"] = {
             k: v
             for k, v in {"weather": weather_tags[:2], "routes": route_tags[:3]}.items()
             if v
@@ -500,10 +544,15 @@ async def plan_multi_day_itinerary(
     *,
     trip_days: int = 3,
     place_hint: str = "",
+    preferred_tags: list[str] | None = None,
     prefetched: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[str], str]:
     days = max(2, min(int(trip_days or 3), 10))
-    label, spots, notes = select_multi_place_spots(attractions, limit=min(4 + days * 2, 12))
+    label, spots, notes = select_multi_place_spots(
+        attractions,
+        limit=min(4 + days * 2, 12),
+        preferred_tags=preferred_tags,
+    )
     if place_hint:
         label = place_hint
     if len(spots) < 1:
@@ -513,19 +562,31 @@ async def plan_multi_day_itinerary(
     weather_tags, route_tags, skip_weather = _prefetched_bits(prefetched)
 
     tool_ctx = ToolContext(spots=_spot_index_from_spots(spots))
-    tools = select_itinerary_tools(multi_day=True, skip_weather=skip_weather)
-    broker = build_broker(ctx=tool_ctx, names=itinerary_tool_names(multi_day=True, skip_weather=skip_weather))
+    # 预取已给天气+路线：不再开工具轮，一次成文。
+    prefetch_ready = bool(skip_weather and route_tags)
+    tools = (
+        []
+        if prefetch_ready
+        else select_itinerary_tools(multi_day=True, skip_weather=skip_weather)
+    )
+    broker = build_broker(
+        ctx=tool_ctx,
+        names=itinerary_tool_names(multi_day=True, skip_weather=skip_weather),
+        timeout_cap_sec=6.0,
+    )
     max_rounds = 1 if skip_weather else 2
+    if prefetch_ready:
+        max_rounds = 0
     max_calls = 3 if skip_weather else 5
     reminder = (
         f"必须输出【第1天】…【第{days}天】+【交通概览】+【注意】；每天一段、段内分上午/下午/晚上多行，"
         f"天与天之间空一行；可跨城；工具合计≤{max_calls}；禁止 nearby；"
-        "美食用 region_foods；缺结果写以现场为准。"
+        "美食只用【当地美食参考】里给出的；没有就不写具体店名。"
     )
     if skip_weather:
         reminder += (
-            "conclusions.weather 已给出，禁止再调 weather_query；"
-            "有 conclusions.routes 时优先采用，仅同城缺边再 amap_route。"
+            "已核实天气已给出，禁止再调 weather_query；"
+            "已核实交通路线优先采用，仅同城缺边再 amap_route。"
         )
     else:
         reminder += "按需 weather_query 后再排户外/室内。"
@@ -533,12 +594,13 @@ async def plan_multi_day_itinerary(
     payload: dict[str, Any] = {
         "query": query,
         "place": label,
-        "trip_days": days,
-        "spots": public_cards(spots),
-        "region_foods": region_foods,
-        "gate_notes": notes,
-        "output_reminder": reminder,
-        "tool_budget": {
+        "出行天数": days,
+        # 16日测试问题：交付给模型的键名用中文业务名，避免内部字段名被模型照抄进回答。
+        "候选景点": public_cards(spots),
+        "当地美食参考": region_foods,
+        "补充说明": notes,
+        "输出要求": reminder,
+        "工具预算": {
             "max_calls": max_calls,
             "core_spots_per_day": "1-2",
             "nearby_per_day_max": 0,
@@ -551,12 +613,13 @@ async def plan_multi_day_itinerary(
         },
     }
     if weather_tags or route_tags:
-        payload["conclusions"] = {
+        payload["已核实结论"] = {
             k: v
             for k, v in {"weather": weather_tags[:2], "routes": route_tags[:3]}.items()
             if v
         }
     user = json.dumps(payload, ensure_ascii=False)
+    _t0 = time.perf_counter()
     try:
         content, _pin, _pout, trace = await with_soft_deadline(
             qwen.chat_with_tools(
@@ -575,7 +638,20 @@ async def plan_multi_day_itinerary(
             _soft_deadline_sec(),
             label="itinerary_multi_day",
         )
+        logger.info(
+            "itinerary multi_day gen: %.0fms days=%d rounds=%d tools=%d trace=%d text=%d",
+            (time.perf_counter() - _t0) * 1000,
+            days,
+            max_rounds,
+            len(tools),
+            len(trace or []),
+            len(content or ""),
+        )
     except QwenError:
+        logger.info(
+            "itinerary multi_day gen failed after %.0fms",
+            (time.perf_counter() - _t0) * 1000,
+        )
         return "", [], notes + ["多日行程服务暂不可用"], label
 
     text = strip_coordinates((content or "").strip())

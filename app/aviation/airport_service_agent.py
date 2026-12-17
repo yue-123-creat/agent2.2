@@ -62,6 +62,10 @@ _NEARBY_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("停车场", "停车场"),
     ("购物", "购物"),
     ("免税", "购物"),
+    ("商场", "购物中心"),
+    ("购物中心", "购物中心"),
+    ("逛街", "购物中心"),
+    ("商圈", "购物中心"),
     ("景点", "风景名胜"),
     ("公园", "风景名胜"),
     # 便利店 / 超市 / 药店 这类「落地马上要用」的点。
@@ -624,7 +628,11 @@ async def run_airport_service(
         )
 
         body_limit = _INTENT_BODY_LIMIT.get(ticket.intent, 1600)
-        raw_official = extract_official_body(official_md, limit=body_limit)
+        raw_official = extract_official_body(
+            official_md,
+            limit=body_limit,
+            drop_base_info=ticket.intent == "nearby",
+        )
         cleaned_official = clean_official_markdown(raw_official)
         if cleaned_official.strip():
             if allow_polish and qwen is not None:
@@ -707,8 +715,10 @@ _INTERNAL_SECTION_RE = re.compile(
 )
 _NO_HIT_MARK = "（本问未精准命中库表服务行）"
 # 机场基础信息的条目行（多分类时会重复出现，按内容去重）
+# 三字码也算基础信息：业务 agent 已单独给出机场名/码，
+# 官网段落再带一遍会变成「三字码：HGH」重复两行。
 _BASE_INFO_ITEM_RE = re.compile(
-    r"^-\s*(?:名称|城市|别名|运营规则)\s*[:：].*$",
+    r"^-\s*(?:三字码|名称|城市|别名|运营规则)\s*[:：].*$",
     re.M,
 )
 # details 的 jsonb 包装键（渲染时会带出字段名，内部结构不应给用户看）
@@ -735,7 +745,9 @@ _INTENT_BODY_LIMIT: dict[str, int] = {
 }
 
 
-def extract_official_body(markdown: str, *, limit: int = 0) -> str:
+def extract_official_body(
+    markdown: str, *, limit: int = 0, drop_base_info: bool = False
+) -> str:
     """从工具 markdown 里抽出可直接给用户的正文。
 
     剔除：内部小节标题、「未命中」占位行、重复的机场基础信息条目、
@@ -743,6 +755,9 @@ def extract_official_body(markdown: str, *, limit: int = 0) -> str:
     保留：服务条目（位置/详情）与向量切片正文。
 
     limit > 0 时按篇幅预算截断（nearby 场景官网只做背景补充）。
+    drop_base_info=True 时机场名片条目（三字码/名称/城市/别名）整体丢弃：
+    nearby 场景的主答案是第三方 POI，官网侧若只剩名片，
+    贴出来就是「三字码：HGH」这种与问题无关的噪音。
     """
     text = str(markdown or "").strip()
     if not text:
@@ -782,6 +797,8 @@ def extract_official_body(markdown: str, *, limit: int = 0) -> str:
             continue
         # 机场基础信息条目：多分类查询会重复输出，按内容去重
         if _BASE_INFO_ITEM_RE.match(stripped):
+            if drop_base_info:
+                continue
             if stripped in seen_base_items:
                 continue
             seen_base_items.add(stripped)
@@ -849,7 +866,9 @@ def build_service_text(
     # 官网侧正文（按意图控制篇幅：nearby 场景官网只做背景补充）
     body_limit = _INTENT_BODY_LIMIT.get(ticket.intent, 1600)
     md = extract_official_body(
-        str((official_payload or {}).get("markdown") or ""), limit=body_limit
+        str((official_payload or {}).get("markdown") or ""),
+        limit=body_limit,
+        drop_base_info=ticket.intent == "nearby",
     )
     official_has = bool(md) or bool((official_payload or {}).get("db_precise_hit"))
 
@@ -907,7 +926,11 @@ def build_service_text(
     # 之间天然歧义。这里默认给真实 POI（距离 + 营业时间），
     # 再用一句话把「想看值得专程去的地方」的出口留给用户，
     # 避免整轮反问（clarify_only 会拦掉整个回答）。
-    if ext_items:
+    # 用户本来就在问逛街/商场时不再补这句（否则是答完又问同一件事）。
+    _already_asked = bool(
+        re.search(r"逛|商场|购物|商圈|百货|免税", str(query or ""))
+    )
+    if ext_items and not _already_asked:
         parts.append(
             f"想看{label}周边值得专门去的地方（景区、逛街那种），"
             "也可以说一声，我按这个再帮您挑。"

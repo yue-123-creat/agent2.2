@@ -83,15 +83,25 @@ class Settings(BaseSettings):
     llm_budget_per_turn: int = 4
     # 单条支线（攻略/航班/闲聊）的墙钟上限；超时只降级该支线，不拖垮整轮（0 = 不限制）
     branch_timeout_sec: float = 120.0
-    # travel 生成软截止：超过即取消并回降级草稿，不硬等 HTTP 超时（0 = 关闭）
+    # travel 生成软截止：首 token 前最多等这么久；开始输出后按空闲超时判断（0 = 关闭）
     travel_soft_deadline_sec: float = 30.0
+    # 流式输出中连续这么久没有新 token 才判定卡死并取消（持续出字则不掐）
+    travel_stream_idle_sec: float = 10.0
+    # 草稿润色是长文本二次生成：给它单独的短截止，超时就回退草稿（0 = 不限制）
+    travel_polish_deadline_sec: float = 12.0
     # 千问 HTTP 超时：必须高于上面的软截止，否则底层先超时、看门狗没机会触发
     qwen_http_timeout_sec: float = 35.0
     # 已有行程草稿时：直接用草稿作答案，不再让模型整份重写（省一次 10~20s 长生成）
     travel_skip_rewrite_with_draft: bool = True
-    # 跳过重写后做一次轻量润色（约 8~10s）；润色结果过不了完整性校验就回退草稿
+    # 跳过重写后做一次轻量润色；润色结果过不了完整性校验就回退草稿
     travel_polish_draft: bool = True
     travel_polish_max_tokens: int = 800
+    # 润色走流式 + 进度看门狗：首 token 前最多等这么久，出字后按空闲超时；
+    # 非流式调用没有进展信号，只能干等满 travel_polish_deadline_sec（实测每轮白等 12s）。
+    travel_polish_first_token_sec: float = 3.0
+    travel_polish_idle_sec: float = 4.0
+    # 润色总墙钟上限（含持续出字的情况）：长文二次生成不该无限拖
+    travel_polish_total_sec: float = 15.0
 
     data_dir: str = "data"
     # 旅游支线默认知识源：legacy=文件旧库；enriched=Postgres attraction_kb（正式路径）
@@ -103,8 +113,11 @@ class Settings(BaseSettings):
     amap_distance_path: str = "/v3/distance"
     amap_direction_driving_path: str = "/v3/direction/driving"
     amap_direction_walking_path: str = "/v3/direction/walking"
+    amap_direction_transit_path: str = "/v5/direction/transit/integrated"
+    amap_direction_bicycling_path: str = "/v4/direction/bicycling"
     amap_place_text_path: str = "/v3/place/text"
     amap_place_around_path: str = "/v3/place/around"
+    amap_inputtips_path: str = "/v3/assistant/inputtips"
 
     # 和风天气 QWeather（自定义 API Host + API KEY；日报路径 /weather/v1/daily/{lat}/{lon}）
     qweather_api_key: str = ""

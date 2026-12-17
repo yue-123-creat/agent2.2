@@ -220,9 +220,12 @@ def allow_call(tool_name: str, client: Any | None = None) -> tuple[bool, str]:
 
 
 def reset_local() -> None:
-    """清掉进程内计数（测试用）。"""
+    """清掉进程内计数与余额耗尽标记（测试用）。"""
     with _local_lock:
         _local_calls.clear()
+        # 16日测试问题：余额耗尽标记也是进程内状态，不一起清会污染后续测试
+        # （前一个用例模拟 403 后，后面的用例全被短路成「额度用尽」）。
+        _local_exhausted.clear()
 
 
 def snapshot(client: Any | None = None) -> dict[str, Any]:

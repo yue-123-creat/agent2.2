@@ -351,7 +351,7 @@ _INTERNAL_SECTION_RE = re.compile(
 )
 _NO_HIT_MARK = "（本问未精准命中库表服务行）"
 _BASE_INFO_ITEM_RE = re.compile(
-    r"^-\s*(?:名称|城市|别名|运营规则)\s*[:：].*$",
+    r"^-\s*(?:三字码|名称|城市|别名|运营规则)\s*[:：].*$",
     re.M,
 )
 _DETAIL_WRAPPER_KEY_RE = re.compile(r"^\s*-\s*(?:text|content|body|value)\s*[:：]\s*(.*)$")

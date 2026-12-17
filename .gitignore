@@ -19,12 +19,17 @@ __pycache__/
 .mypy_cache/
 *.egg-info/
 
-# 测试集不上传（公开仓库只放可复现代码）
-tests/
-
 # 临时脚本 / 调试产物
 _tmp_*.py
 _env_dump.txt
+tmp_*.txt
+probe_*.py
+.render_tmp/
+
+# 工具 / 编辑器本地状态
+.workbuddy/
+.idea/
+.vscode/
 
 # 运行时数据：只保留构建镜像所需的知识库
 data/*

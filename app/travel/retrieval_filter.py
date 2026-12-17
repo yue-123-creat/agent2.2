@@ -31,6 +31,34 @@ _TYPE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 
 _FREE_BODY_RE = re.compile(r"免费|免票|不收门票|免门票|免费开放")
 
+# 抽象地理特征（slot_resolve 已归一）→ 库内 should 标签。
+# 它只是场景修饰词：命不中标签也不淘汰候选，只做加分/降权。
+_GEO_FEATURE_TO_TAG: dict[str, list[str]] = {
+    "海边": ["自然风光"],
+    "海岛": ["自然风光"],
+    "山上": ["登山徒步", "自然风光"],
+    "草原": ["自然风光"],
+    "古镇": ["古镇"],
+    "湖边": ["自然风光"],
+    "雪山": ["自然风光"],
+    "沙漠": ["自然风光"],
+    "森林": ["自然风光"],
+    "温泉": ["自然风光"],
+    "乡村": ["自然风光"],
+}
+
+
+def geo_feature_tags(geo: str) -> list[str]:
+    """抽象地理特征 → should 标签（保持 TAG_VOCAB 内，去重保序）。"""
+    g = str(geo or "").strip()
+    if not g:
+        return []
+    out: list[str] = []
+    for t in _GEO_FEATURE_TO_TAG.get(g, []):
+        if t in TAG_VOCAB and t not in out:
+            out.append(t)
+    return out
+
 
 @dataclass
 class RetrievalFilter:
@@ -119,6 +147,14 @@ def build_retrieval_filter(
     spot_norm = normalize_name(spot) if spot else None
 
     should_tags, should_raw, mapped_free = extract_should_from_query(query)
+    # 抽象地理特征（海边/山上/草原…）：当检索修饰词，只加分不淘汰。
+    geo = str(s.get("geo_feature") or "").strip()
+    if geo:
+        for t in geo_feature_tags(geo):
+            if t not in should_tags:
+                should_tags.append(t)
+        if geo not in should_raw:
+            should_raw.append(geo)
     # slots 里若已有 tags
     prior_tags = s.get("should_tags") or s.get("tags")
     if isinstance(prior_tags, (list, tuple)):
@@ -152,6 +188,8 @@ def build_retrieval_filter(
         flags.append("travel_filter_must_missing")
     if rf.should_tags:
         flags.append("travel_filter_should_tags")
+    if geo:
+        flags.append(f"travel_filter_geo_feature:{geo}")
     if mapped_free:
         flags.append("travel_filter_should_mapped_free")
     if rf.type:
@@ -300,4 +338,10 @@ def should_rerank_instruction(rf: RetrievalFilter) -> str:
             "命中越多越好；未全部命中不要直接丢弃；"
             "缺个别标签但语义很贴题可保留并排稍后。"
         )
+    geo = next(
+        (r for r in rf.should_raw if r in _GEO_FEATURE_TO_TAG),
+        "",
+    )
+    if geo:
+        parts.append(f"场景修饰：「{geo}」是地理场景词，用于筛选同类氛围的目的地，不是城市或景点名。")
     return "".join(parts)

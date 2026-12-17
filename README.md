@@ -1,6 +1,6 @@
 # airline_travel_agent（P0 完成 · P1.1 进行中）
 
-航空/旅行问答编排服务。架构规格见同级 [`travel-qa-agent/docs/architecture.md`](../travel-qa-agent/docs/architecture.md)。
+航空/旅行问答编排服务。架构与设计说明见 [`docs/`](docs/)。
 
 | 项 | 定案 |
 |----|------|
@@ -19,8 +19,8 @@
 ## 启动（推荐 Docker Compose）
 
 ```bash
-cd d:\Projects\airline_travel_agent
-copy .env.example .env
+cd agent2.2
+cp .env.example .env   # Windows: copy .env.example .env
 # 编辑 .env：填入 DASHSCOPE_API_KEY；并设置 POSTGRES_PASSWORD 强口令
 # （DATABASE_URL 的密码须与 POSTGRES_PASSWORD 一致；
 #   Compose 内 DATABASE_URL 会自动由 POSTGRES_* 派生，无需手改）

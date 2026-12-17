@@ -63,10 +63,22 @@ _QUERY_NOISE = re.compile(
     r"自由行|跟团|深度游|环线"
 )
 
+# 排除/对比句式：「青海除了青海湖值得去」「成都除了宽窄巷子还有什么」。
+# 「除了X」里的 X 是**排除项**，不是用户想找的景点名；整体剥掉，
+# 别让「除了」被当成 name_query。
+_EXCLUSION_RE = re.compile(
+    r"(?:除了|去除|除去|除开|不算|不看|不要)\s*"
+    r"[\u4e00-\u9fffA-Za-z0-9·\s]{1,12}?"
+    r"(?=还有|以外|之外|外|$|值得|推荐|有哪|有什么|呢|啊|嘛|呀|\s)"
+    r"|(?<![\u4e00-\u9fff])(?:还|另外|此外|别的|其他)[\u4e00-\u9fff]{0,4}?"
+    r"(?=值得|推荐|去哪|哪里|有哪|有什么|好玩)"
+)
+
 # 粘在景点名后的口语后缀（噪声未剥净时再剥一层）
 _NAME_TAIL = re.compile(
     r"(?:在哪里啊?|在哪啊?|哪里啊?|怎么去|如何到达|位置|地址|交通|"
     r"附近有?什么美食|有什么美食|附近吃什么|美食|好吃|"
+    r"值得一去|值得去|值得吗|值得|怎么样|好不好玩|好玩吗|好玩|"
     r"门票|开放时间|介绍一下?|是什么|的?(?:图片|照片)|图片|照片|的|"
     r"啊|呢|呀|吗|吧)+$"
 )
@@ -84,7 +96,20 @@ _DAY_NUM = {
     "九": 9,
     "十": 10,
 }
-_DAYS_RE = re.compile(r"(\d+)\s*日游|(?:([一二三四五六七八九十两]))\s*日游")
+_DAYS_RE = re.compile(
+    r"(\d+)\s*天\s*(\d+)\s*晚"
+    r"|(?<!月)(\d+)\s*(?:日|天)(?!\s*[后前内以号])"
+    r"(?!\s*(?:出发|起飞|抵达|到达|飞|去))"
+    r"(?:游|行程|攻略|怎么玩|安排)?"
+    r"|(?:([一二三四五六七八九十两]))\s*(?:日|天)(?:游|行程|攻略|怎么玩|安排)?"
+)
+# 「第N天/第N日」是指代某一天，不是总天数；只认带「第」的写法。
+_DAY_REF_RE = re.compile(r"第\s*([一二三四五六七八九十两\d]+)\s*[天日]")
+# 裸「周末」= 两天（只在给了游玩动词/行程意图时才算天数）
+_WEEKEND_DAYS_RE = re.compile(r"周末|跨周末")
+_WEEKEND_PLAY_RE = re.compile(
+    r"去|玩|逛|游|行程|攻略|安排|规划|路线|怎么玩|两天|2\s*天"
+)
 _MULTI_HINT = re.compile(
     r"多日游|几日游|环线|跨城|多地|多城|自由行|"
     r"(?:[2-9]|1\d|[二三四五六七八九十两])\s*日游|"
@@ -183,18 +208,51 @@ class TravelIntent:
     trip_days: int = 1
 
 
-def parse_trip_days(query: str) -> int | None:
-    q = query or ""
-    m = _DAYS_RE.search(q)
+def parse_day_reference(query: str) -> int | None:
+    """「第三日/第3天」→ 3；总天数是行程天数，不是「第N天」。
+
+    中文数字按逐位取值（「十二」= 12）。
+    """
+    m = _DAY_REF_RE.search(query or "")
     if not m:
         return None
-    if m.group(1):
+    tok = m.group(1) or ""
+    if tok.isdigit():
+        n = int(tok)
+    else:
+        # 「十」=10，「十二」=12，「三」=3
+        if tok.startswith("十"):
+            n = 10 + _DAY_NUM.get(tok[1:], 0) if len(tok) > 1 else 10
+        elif "十" in tok:
+            head, _, tail = tok.partition("十")
+            n = _DAY_NUM.get(head, 1) * 10 + (_DAY_NUM.get(tail, 0) if tail else 0)
+        else:
+            n = _DAY_NUM.get(tok, 0)
+    return n if 1 <= n <= 30 else None
+
+
+def parse_trip_days(query: str) -> int | None:
+    q = query or ""
+    # 先剥掉「第N天/第N日」：它是第几天，不是总共几天。
+    q = _DAY_REF_RE.sub(" ", q)
+    m = _DAYS_RE.search(q)
+    if not m:
+        if _WEEKEND_DAYS_RE.search(q) and _WEEKEND_PLAY_RE.search(q):
+            return 2
+        return None
+    if m.group(1) and m.group(2):
+        # 「2天1晚」→ 天数取大的那个（2 天）
         try:
-            n = int(m.group(1))
+            return max(1, min(max(int(m.group(1)), int(m.group(2)) + 1), 10))
+        except ValueError:
+            return None
+    if m.group(3):
+        try:
+            n = int(m.group(3))
             return max(1, min(n, 10))
         except ValueError:
             return None
-    return _DAY_NUM.get(m.group(2) or "", None)
+    return _DAY_NUM.get(m.group(4) or "", None)
 
 
 def infer_trip_mode(
@@ -204,6 +262,8 @@ def infer_trip_mode(
     province_norms: list[str],
 ) -> tuple[TripMode, int]:
     q = query or ""
+    # 「第三日」是指代某一天，不是三天行程：先剥掉再判多日。
+    q = _DAY_REF_RE.sub(" ", q)
     days = parse_trip_days(q)
     if days == 1:
         return "same_city_day", 1
@@ -303,6 +363,8 @@ def parse_travel_intent(query: str) -> TravelIntent:
     residual = _SHORT_RUN_RE.sub(" ", residual)
     for tag in tags:
         residual = residual.replace(tag, " ")
+    # 排除项先剥：「除了青海湖」「除了宽窄巷子还」整体去掉，避免残留成 name_query。
+    residual = _EXCLUSION_RE.sub(" ", residual)
     residual = _QUERY_NOISE.sub(" ", residual)
     residual = re.sub(r"\s+", " ", residual).strip()
     tokens = re.findall(r"[\u4e00-\u9fa5A-Za-z0-9]{2,}", residual)

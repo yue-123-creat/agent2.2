@@ -192,6 +192,7 @@ def build_llm_context_text(
     ltm: list[dict[str, Any]] | None = None,
     recent_user_only: bool = False,
     facts: dict[str, Any] | None = None,
+    fold_guides: bool = True,
 ) -> str:
     """供 Travel / Aviation 等纯文本 user 前缀。"""
     parts: list[str] = []
@@ -201,7 +202,7 @@ def build_llm_context_text(
     summ = (summary or "").strip()
     if summ:
         parts.append(f"[会话摘要]\n{summ}")
-    recent_block = format_recent_dialogue(recent, user_only=recent_user_only)
+    recent_block = format_recent_dialogue(recent, user_only=recent_user_only, fold_guides=fold_guides)
     if recent_block:
         parts.append(f"[最近对话]\n{recent_block}")
     facts_block = "\n".join(

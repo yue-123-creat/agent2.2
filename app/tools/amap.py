@@ -21,7 +21,7 @@ from app.render.https_url import ensure_https_url
 logger = logging.getLogger(__name__)
 
 DistanceMode = Literal["driving", "walking", "straight"]
-RouteMode = Literal["driving", "walking"]
+RouteMode = Literal["driving", "walking", "transit", "riding"]
 
 # 进程内内存缓存：poi_snapshot / place 文本检索（含坐标）结果复用
 _CACHE_TTL_SEC = 6 * 3600
@@ -144,6 +144,13 @@ def _human_distance(meters: float | None) -> str | None:
     return f"大约{round(meters / 1000.0, 1)}公里"
 
 
+def _parse_floats(value: Any) -> float | None:
+    try:
+        return float(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
 def amap_route_by_coords(
     *,
     origin_lng: float,
@@ -153,16 +160,127 @@ def amap_route_by_coords(
     mode: RouteMode = "driving",
     origin_name: str = "",
     dest_name: str = "",
+    city1: str = "",
+    city2: str = "",
+    prefer: str = "",
 ) -> dict[str, Any]:
     settings = get_settings()
+    origin_s = f"{origin_lng},{origin_lat}"
+    dest_s = f"{dest_lng},{dest_lat}"
+    if mode == "transit":
+        # v5 公交综合：必须给 city1/city2 adcode，否则 RESOURCE_UNAVAILABLE。
+        if not city1 or not city2:
+            return {
+                "ok": False,
+                "error": "transit_needs_city_adcode",
+                "origin_name": origin_name or None,
+                "dest_name": dest_name or None,
+            }
+        path = getattr(settings, "amap_direction_transit_path", None) or "/v5/direction/transit/integrated"
+        data = _get_json(
+            path,
+            {
+                "origin": origin_s,
+                "destination": dest_s,
+                "city1": city1,
+                "city2": city2,
+                "strategy": "0",
+                "show_fields": "cost",
+            },
+        )
+        if str(data.get("status")) != "1":
+            return {
+                "ok": False,
+                "error": data.get("info") or "amap_transit_error",
+                "origin_name": origin_name or None,
+                "dest_name": dest_name or None,
+            }
+        transits = (data.get("route") or {}).get("transits") or []
+        if not transits or not isinstance(transits[0], dict):
+            return {"ok": False, "error": "empty_transits", "origin_name": origin_name or None, "dest_name": dest_name or None}
+
+        def _transit_lines(t: dict[str, Any]) -> list[str]:
+            out: list[str] = []
+            for seg in (t.get("segments") or [])[:4]:
+                if not isinstance(seg, dict):
+                    continue
+                for bl in ((seg.get("bus") or {}).get("buslines") or [])[:1]:
+                    if isinstance(bl, dict) and bl.get("name"):
+                        out.append(str(bl["name"]))
+                if isinstance(seg.get("railway"), dict) and seg["railway"].get("name"):
+                    out.append(str(seg["railway"]["name"]))
+            return out
+
+        def _transit_duration(t: dict[str, Any]) -> float:
+            cost = t.get("cost") if isinstance(t.get("cost"), dict) else {}
+            return _parse_floats(cost.get("duration")) or float("inf")
+
+        rows = [t for t in transits if isinstance(t, dict)]
+        # 用户点名地铁 → 优先含地铁的方案（全地铁优先，再看耗时）；
+        # 否则按耗时从短到长。高德的 transits[0] 不一定是最好方案：
+        # 双流→天府首位是 3 小时公交专线，地铁方案排在后面（1 小时 46 分）。
+        want_metro = "地铁" in str(prefer or "")
+        if want_metro:
+            metro_rows = [t for t in rows if any("地铁" in ln for ln in _transit_lines(t))]
+            pure_metro = [
+                t
+                for t in metro_rows
+                if _transit_lines(t)
+                and all(("地铁" in ln or "号线" in ln) for ln in _transit_lines(t))
+            ]
+            pool = pure_metro or metro_rows or rows
+        else:
+            pool = rows
+        best = min(pool, key=_transit_duration) if pool else transits[0]
+        cost = best.get("cost") if isinstance(best.get("cost"), dict) else {}
+        meters = _parse_floats(best.get("distance")) or 0.0
+        seconds = _parse_floats(cost.get("duration")) or 0.0
+        fee = _parse_floats(cost.get("transit_fee"))
+        lines: list[str] = _transit_lines(best)
+        return {
+            "ok": True,
+            "mode": "transit",
+            "origin_name": origin_name or None,
+            "dest_name": dest_name or None,
+            "approx_distance": _human_distance(meters),
+            "approx_time": _human_duration(seconds),
+            "transit_fee": fee,
+            "transit_lines": lines[:4],
+            "step_summary": lines[:4],
+        }
+    if mode == "riding":
+        path = getattr(settings, "amap_direction_bicycling_path", None) or "/v4/direction/bicycling"
+        data = _get_json(path, {"origin": origin_s, "destination": dest_s})
+        # v4 bicycling：status 字段可能缺失，data.paths 才是结果
+        paths = (data.get("data") or {}).get("paths") or []
+        if not paths or not isinstance(paths[0], dict):
+            return {"ok": False, "error": data.get("info") or "empty_paths", "origin_name": origin_name or None, "dest_name": dest_name or None}
+        best = paths[0]
+        meters = _parse_floats(best.get("distance")) or 0.0
+        seconds = _parse_floats(best.get("duration")) or 0.0
+        steps: list[str] = []
+        for step in (best.get("steps") or [])[:5]:
+            if isinstance(step, dict):
+                instr = _blank(step.get("instruction")) or _blank(step.get("road"))
+                if instr:
+                    steps.append(instr)
+        return {
+            "ok": True,
+            "mode": "riding",
+            "origin_name": origin_name or None,
+            "dest_name": dest_name or None,
+            "approx_distance": _human_distance(meters),
+            "approx_time": _human_duration(seconds),
+            "step_summary": steps,
+        }
     if mode == "walking":
         path = getattr(settings, "amap_direction_walking_path", None) or "/v3/direction/walking"
-        params = {"origin": f"{origin_lng},{origin_lat}", "destination": f"{dest_lng},{dest_lat}"}
+        params = {"origin": origin_s, "destination": dest_s}
     else:
         path = getattr(settings, "amap_direction_driving_path", None) or "/v3/direction/driving"
         params = {
-            "origin": f"{origin_lng},{origin_lat}",
-            "destination": f"{dest_lng},{dest_lat}",
+            "origin": origin_s,
+            "destination": dest_s,
             "extensions": "base",
             "strategy": "0",
         }
@@ -344,10 +462,11 @@ def amap_poi_snapshot_by_name(*, name: str, city: str = "") -> dict[str, Any]:
     path = getattr(settings, "amap_place_text_path", None) or "/v3/place/text"
 
     def _search(city_arg: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        params: dict[str, Any] = {"keywords": name, "offset": 5, "page": 1, "extensions": "all"}
+        params: dict[str, Any] = {"keywords": name, "offset": 10, "page": 1, "extensions": "all"}
         if city_arg:
+            # city 只作「相关城市」的软提示，不 citylimit：硬限制会把
+            # 「青海湖」锁进成都市，命中「青海湖工具四川总代理」这类同名杂店。
             params["city"] = city_arg
-            params["citylimit"] = "true"
         data = _get_json(path, params)
         if str(data.get("status")) != "1":
             return data, []
@@ -379,33 +498,47 @@ def amap_poi_snapshot_by_name(*, name: str, city: str = "") -> dict[str, Any]:
         _cache_set(snap_key, empty)
         return empty
 
-    def score(p: dict[str, Any]) -> int:
-        title = str(p.get("name") or "")
-        s = 100 if title == name else (40 if name in title else 0)
-        if str(p.get("type") or "").startswith("旅游景点"):
-            s += 20
-        return s
+    # 地理校验：名称等级 + 类型 + adcode 归属。有 city 时只接受同城，
+    # 没有就返回候选城市让上层追问，绝不拿异地同名点凑数。
+    from app.geo.resolver import (
+        ambiguous_place_cities,
+        is_natural_landmark,
+        pick_candidate,
+        rank_candidates,
+        resolve_district,
+        resolve_entrance,
+    )
 
     city_parts = [
         x.strip()
         for x in re.split(r"[+＋、/／,，\s]+", city_use or "")
         if x.strip()
     ]
+    # 用户没给城市、且同名地点跨省散落（人民公园 → 成都/上海/天津…）：
+    # 不猜坐标，直接返回候选城市让上层追问；用户补了城市再继续调工具。
+    if not city_parts:
+        from app.geo.resolver import _preferred_region
 
-    def city_match(p: dict[str, Any]) -> bool:
-        # 有 city 时优先同城 POI：否则「大阪城公园」会匹配到芜湖的同名点。
-        # 多城联游（东京+大阪）接受命中其中任一城；pname 兜底覆盖「日本」这类国家名。
-        if not city_parts:
-            return True
-        poi_city = str(p.get("cityname") or "")
-        poi_prov = str(p.get("pname") or "")
-        return any(
-            _poi_city_matches(poi_city, part) or _poi_city_matches(poi_prov, part)
-            for part in city_parts
-        )
-
-    ranked = sorted(pois, key=lambda p: (city_match(p), score(p)), reverse=True)
-    poi = ranked[0]
+        amb = ambiguous_place_cities(name, preferred_region=_preferred_region(name))
+        if amb:
+            ambiguous = {
+                "ok": True,
+                "name": name,
+                "ambiguous": True,
+                "candidate_cities": amb,
+                "opening_hours": None,
+                "adult_price": None,
+                "is_free": None,
+                "ticket_remark": None,
+                "photos": [],
+                "photos_md": "",
+                "note": "同名地点分布在多个城市，需要用户指定城市",
+            }
+            _cache_set(snap_key, ambiguous)
+            return ambiguous
+    district = resolve_district(city_parts[0]) if city_parts else None
+    candidates = rank_candidates(pois, query=name, city=city_use, district=district)
+    picked, geo_flags = pick_candidate(candidates, city=city_use)
     # 同名 POI 可能散落多城：把候选城市带出去，供调用方在无法确定城市时追问。
     candidate_cities: list[str] = []
     for p in pois:
@@ -413,12 +546,7 @@ def amap_poi_snapshot_by_name(*, name: str, city: str = "") -> dict[str, Any]:
         if c and c not in candidate_cities:
             candidate_cities.append(c)
     candidate_cities = candidate_cities[:5]
-    # 名称不相关（如「环球影城日本」→「环球影城大酒店」）宁可无图，也不配错图
-    if score(poi) < 40:
-        poi = {}
-    # 给了城市却没有任何同城 POI：不接受异地同名点（宁缺毋滥）
-    if poi and city_use and not city_match(poi):
-        poi = {}
+    poi = picked.poi if picked is not None else {}
     if not poi:
         no_match = {
             "ok": True,
@@ -431,6 +559,7 @@ def amap_poi_snapshot_by_name(*, name: str, city: str = "") -> dict[str, Any]:
             "photos_md": "",
             "candidate_cities": candidate_cities,
             "note": "高德未返回同城匹配，开放时间/票价未知",
+            "geo_flags": geo_flags,
         }
         _cache_set(snap_key, no_match)
         return no_match
@@ -452,12 +581,28 @@ def amap_poi_snapshot_by_name(*, name: str, city: str = "") -> dict[str, Any]:
         except ValueError:
             lat = lng = None
     poi_name = _blank(poi.get("name")) or name
+    # 大湖/大山：几何中心（湖面/山体）不可达，坐标改到游客中心/景区入口。
+    # 仅保留展示名（「青海湖」），坐标/地址/行政区来自入口点。
+    entrance = None
+    if is_natural_landmark(name):
+        entrance = resolve_entrance(name, city=city_use, pois=pois, ref_lng=lng, ref_lat=lat)
+        if entrance is not None:
+            lng, lat = entrance.lng, entrance.lat
     photo_urls = extract_photo_urls(poi.get("photos"), limit=3)
     photos_md = photos_to_markdown(poi_name, photo_urls, limit=3)
+    cityname = _blank(poi.get("cityname")) or (entrance.cityname if entrance else "")
+    pname = _blank(poi.get("pname")) or (entrance.pname if entrance else "")
+    adcode = _blank(poi.get("adcode")) or (entrance.adcode if entrance else "")
+    if entrance is not None:
+        # 坐标已换成入口点：行政区/城市随入口点走（青海湖湖面在海北州，
+        # 二郎剑入口在海南州），否则路线 adcode 与坐标对不上。
+        cityname = entrance.cityname or cityname
+        pname = entrance.pname or pname
+        adcode = entrance.adcode or adcode
     result = {
         "ok": True,
         "name": poi_name,
-        "address": _blank(poi.get("address")),
+        "address": _blank(poi.get("address")) if entrance is None else entrance.name,
         "opening_hours": opening,
         "adult_price": price,
         "is_free": is_free,
@@ -465,13 +610,16 @@ def amap_poi_snapshot_by_name(*, name: str, city: str = "") -> dict[str, Any]:
         "duration_hours": None,
         "lat": lat,
         "lng": lng,
-        "adcode": _blank(poi.get("adcode")),
-        "pname": _blank(poi.get("pname")),
-        "cityname": _blank(poi.get("cityname")),
+        "adcode": adcode,
+        "pname": pname,
+        "cityname": cityname,
         "candidate_cities": candidate_cities,
+        "entrance_name": entrance.name if entrance else None,
         "photos": photo_urls,
         "photos_md": photos_md,
     }
+    if entrance is not None:
+        result["geo_flags"] = list(geo_flags) + [f"geo_entrance:{entrance.name}"]
     _cache_set(snap_key, result)
     return result
 
@@ -689,6 +837,9 @@ def _handle_amap_route_coords(args: dict[str, Any], _ctx: Any) -> dict[str, Any]
         mode=str(args.get("mode") or "driving"),  # type: ignore[arg-type]
         origin_name=str(args.get("origin_name") or ""),
         dest_name=str(args.get("dest_name") or ""),
+        city1=str(args.get("city1") or ""),
+        city2=str(args.get("city2") or ""),
+        prefer=str(args.get("prefer") or ""),
     )
 
 
@@ -908,7 +1059,7 @@ def _register() -> None:
     register(
         ToolSpec(
             name="amap_route_coords",
-            description="按坐标算驾车/步行路线（内部预取工具，不对模型开放）。",
+            description="按坐标算路线（驾车/步行/公交/骑行；内部预取工具，不对模型开放）。",
             parameters={
                 "type": "object",
                 "properties": {
@@ -916,9 +1067,12 @@ def _register() -> None:
                     "origin_lat": {"type": "number"},
                     "dest_lng": {"type": "number"},
                     "dest_lat": {"type": "number"},
-                    "mode": {"type": "string", "enum": ["driving", "walking"]},
+                    "mode": {"type": "string", "enum": ["driving", "walking", "transit", "riding"]},
                     "origin_name": {"type": "string"},
                     "dest_name": {"type": "string"},
+                    "city1": {"type": "string", "description": "公交模式：起点城市 adcode"},
+                    "city2": {"type": "string", "description": "公交模式：终点城市 adcode"},
+                    "prefer": {"type": "string", "description": "公交模式偏好（如 地铁）：用于在多个方案里挑选"},
                 },
                 "required": [
                     "origin_lng",

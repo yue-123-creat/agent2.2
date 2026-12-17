@@ -55,26 +55,42 @@ def ticket_of(item: dict[str, Any]) -> str:
 
 
 def address_of(item: dict[str, Any]) -> str:
+    """景点地址：顶层 address → location.address（两种库里都出现过）。"""
     loc = item.get("location") if isinstance(item.get("location"), dict) else {}
     return str(item.get("address") or loc.get("address") or "")
 
 
 def transport_of(item: dict[str, Any]) -> str:
+    """交通：顶层 transport → location.transport → visit_info.transport（str 或 dict）。
+
+    visit_info.transport 可能是结构化 dict（地铁/公交/自驾…），按值拼接成一句。
+    """
+    visit = item.get("visit_info") if isinstance(item.get("visit_info"), dict) else {}
     loc = item.get("location") if isinstance(item.get("location"), dict) else {}
-    return str(item.get("transport") or loc.get("transport") or "")
+    t = item.get("transport") or loc.get("transport") or visit.get("transport")
+    if isinstance(t, str) and t.strip():
+        return t.strip()
+    if isinstance(t, dict):
+        bits = [str(v).strip() for v in t.values() if v]
+        return "；".join(bits) if bits else ""
+    return ""
 
 
 def duration_of(item: dict[str, Any]) -> str:
+    """建议游玩时长 →「约2小时」。visit_info 优先，其次顶层；非正数/脏值返回空串。"""
     visit = item.get("visit_info") if isinstance(item.get("visit_info"), dict) else {}
-    hours = item.get("duration_hours") or visit.get("duration_hours")
-    if hours in (None, ""):
-        return ""
+    hours = visit.get("duration_hours")
+    if hours is None:
+        hours = item.get("duration_hours")
     try:
         h = float(hours)
     except (TypeError, ValueError):
-        return str(hours)
-    text = f"{h:g} 小时"
-    return text
+        return ""
+    if h <= 0:
+        return ""
+    if abs(h - int(h)) < 1e-6:
+        return f"约{int(h)}小时"
+    return f"约{h:g}小时"
 
 
 def item_lat_lng(item: dict[str, Any]) -> tuple[float | None, float | None]:

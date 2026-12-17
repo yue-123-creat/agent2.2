@@ -228,11 +228,12 @@ _RULES: list[Rule] = [
     # 航班检索：机票/航班 + 航线
     (CAP_FLIGHT_SEARCH, re.compile(r"(?:航班|机票).{0,12}(?:从|飞|到|前往|拉|列|查|找|看|有|吗)|从.{0,8}飞.{0,8}(?:航班|机票)"), 85),
     # 机场周边（空间外部限定词 + 品类词）；是否有机场线索在 match_capabilities 里门控
-    (CAP_AIRPORT_NEARBY, re.compile(r"(?:附近|周边|周围|旁边|机场外|出机场|出航站楼).{0,12}(?:酒店|餐厅|吃饭|餐饮|美食|好吃的|小吃|吃点|饭|店|停车|住宿|过夜|便利店|超市|药店|医院|银行|ATM|购物|免税|咖啡|茶馆|酒吧|景点|公园)"), 80),
+    (CAP_AIRPORT_NEARBY, re.compile(r"(?:附近|周边|周围|旁边|机场外|出机场|出航站楼).{0,12}(?:酒店|餐厅|吃饭|餐饮|美食|好吃的|小吃|吃点|饭|店|停车|住宿|过夜|便利店|超市|药店|医院|银行|ATM|购物|购物中心|商场|商圈|逛街|免税|咖啡|茶馆|酒吧|景点|公园)"), 80),
     # 机场静态：航站业务/楼内设施/值机/安检/行李
     (CAP_AIRPORT_STATIC, re.compile(r"(?:值机|安检|登机|行李|航站楼|T\s*[123]|候机|柜台|几号门|几号口|休息区|母婴室|洗手间|厕所|饮水机|插座|充电|贵宾|休息室|机场怎么走|机场怎么去|到市区|怎么去市区|机场.{0,4}距离)"), 75),
     # 行程规划
-    (CAP_TRAVEL_GUIDE, re.compile(r"(?:攻略|行程|路线|安排|规划|计划|怎么玩|自由行|一日游|两日游|三日游|多日游|\d+\s*日游|几天)"), 70),
+    # 「安排」是裸词，不进规则表：由 capability_scores 的组合判定（见 _PLAN_ARRANGE_RE）。
+    (CAP_TRAVEL_GUIDE, re.compile(r"(?:攻略|行程|路线|规划|计划|怎么玩|自由行|一日游|两日游|三日游|多日游|\d+\s*日游|几天)"), 70),
     # 两点间路径（A 到 B 多久/多远/怎么走）：由 match_capabilities 里的结构判定抬高优先级
     (CAP_POI_ROUTE, re.compile(r"(?:多久|多远|几公里|多少公里|多长时间|怎么走|怎么去|开车|驾车|打车|地铁|步行)"), 62),
     # 景点/美食咨询（含「有什么好玩/推荐」与定性追问「适合带娃吗/值得去吗」）
@@ -299,20 +300,61 @@ _ANCHOR_STOPWORDS = frozenset({"这里", "那里", "这儿", "那儿", "附近",
 # 两点路径：A 到/去/至 B + 路程词。token 排除连接词，避免把整句吞成一个地名。
 _POI_TOKEN = r"[^，,。；;！!？?\s到去至]{2,20}"
 # 地名后面常跟的语气字（「人民公园有」「外滩呢」），不能算进地名。
-_POI_TOKEN_TAIL = r"有没|有没有|有|是否|呢|啊|呀|吗|吧"
+_POI_TOKEN_TAIL = (
+    r"有没|有没有|有|是否|呢|啊|呀|吗|吧|自驾|开车|驾车|打车|骑车|骑行|"
+    r"坐地铁|乘地铁|地铁|坐公交|坐大巴|坐车|乘车|怎么坐车|怎么乘车|"
+    r"交通|怎么去|怎么走|怎么到|如何到|如何去"
+)
 _POI_PAIR_RE = re.compile(
     rf"(?:从)?\s*({_POI_TOKEN}?)\s*(?:到|去|至|前往)\s*({_POI_TOKEN}?)(?:{_POI_TOKEN_TAIL})?\s*"
     r"(?:(?:要|得|需要|大概|大约)\s*(?:多久|多远|多长时间)|几公里|多少公里|怎么走|怎么去|"
     r"开车|驾车|打车|地铁|步行|路程|耗时|多久|多远|多长时间|呢|啊|呀|吗|有没|有没有|有|是否|？|\?|$)"
 )
 _ROUTE_WORD_RE = re.compile(
-    r"(?:多久|多远|几公里|多少公里|多长时间|怎么走|怎么去|开车|驾车|打车|地铁|步行|路程|耗时)"
+    r"(?:多久|多远|几公里|多少公里|多长时间|怎么走|怎么去|怎么到|如何到|如何去|怎样去|"
+    r"开车|驾车|打车|地铁|步行|路程|耗时|前往|坐车|乘车|怎么坐车|怎么乘车|"
+    r"的?交通|交通方便|怎么过去)"
+)
+# 「从A到B / A去B」本身就是路径请求（无路程词也算），但必须带明确起点结构词，
+# 避免把「成都到上海的航班」这类航线、「成都的交通」这类评价误判成两点路径。
+_FROM_TO_CUE_RE = re.compile(r"(?:从|由|自).{1,20}(?:到|去|至|前往)|(?:到|去|前往).{1,20}(?:怎么|如何|坐车|乘车|交通)")
+# 路径追问：上一轮已算过 A→B，这一轮只问交通方式/耗时（「可以坐地铁吗」「打车要多久」）。
+# slots 里必须有起终点（由上一轮成功路径写回），否则不续判。
+_ROUTE_FOLLOWUP_RE = re.compile(
+    r"(?:坐地铁|地铁|坐公交|公交|大巴|机场大巴|打车|出租车|网约车|开车|自驾|驾车|步行|走路|骑行|"
+    r"有直达|直达|怎么去|怎么走|多久|多远|多长时间|几点|末班|首班|票价|多少钱)"
 )
 # 有这些词时是「行程规划」，不是两点路径。
 _GUIDE_STRONG_RE = re.compile(
     r"(?:攻略|行程|规划|计划|怎么玩|自由行|一日游|两日游|三日游|多日游|\d+\s*日游|几天)"
 )
 _POI_PAIR_STOP = frozenset({"这里", "那里", "这儿", "那儿", "这边", "那边", "我", "你"})
+# 航班/机票语境：此时「A 前往 B」是航线，不是两点路径。
+_FLIGHT_NOUN_RE = re.compile(r"(?:航班|机票|飞机|航线|班次)")
+# 「从成都出发怎么去…」「从成都应该怎么前往…」里动词/语气残片被吞进地名：
+# 反复剥掉尾部这些虚词，只留地名本体。
+_POI_TOKEN_JUNK_RE = re.compile(
+    r"(?:(?:请问|帮我|帮忙|想问|想|应该|可以|能|要|得|大概|大约|一般|通常|"
+    r"出发|动身|启程|怎么|如何|怎样|咋|坐车|走|去|到|前往|到达|"
+    r"的?交通|交通工具|"
+    r"呢|啊|呀|吗|吧|的|了))+$"
+)
+
+
+_POI_TOKEN_LEAD_JUNK_RE = re.compile(
+    r"^(?:(?:请问|帮我|帮忙|想问|问下|想问下|我想|想|应该|可以|能|要|得|"
+    r"怎么|如何|怎样|咋|从|由|坐车|走|去|到|前往|到达|我在|我))+"
+)
+
+
+def _clean_poi_token(tok: str) -> str:
+    t = (tok or "").strip("的了吗呢啊呀吧 ")
+    if not t:
+        return ""
+    cleaned = _POI_TOKEN_JUNK_RE.sub("", t).strip("的了吗呢啊呀吧 ")
+    cleaned = _POI_TOKEN_LEAD_JUNK_RE.sub("", cleaned).strip("的了吗呢啊呀吧 ")
+    # 清理后太短（只剩单字）就保留原名，避免把「外滩」这类两字地名削成「外」。
+    return cleaned if len(cleaned) >= 2 else t
 
 # 「A 飞 B」：明确说了坐飞机 → 归航班 agent，不再当两点驾车路径。
 # 也接受「A 到/去 B 飞多久」：句子里只要有「飞」就算航空方式。
@@ -428,11 +470,15 @@ def extract_poi_pair(q: str) -> tuple[str, str]:
     # 明确在说「飞」→ 归航班 agent，不是驾车路径。
     if extract_fly_pair(text)[0]:
         return "", ""
+    # 航班/机票语境（「从成都前往上海的航班有哪些」）同理：这里的 B 是航线，
+    # 不是两点路径终点，交给航班能力。
+    if _FLIGHT_NOUN_RE.search(text):
+        return "", ""
     m = _POI_PAIR_RE.search(text)
     if not m:
         return "", ""
-    origin = (m.group(1) or "").strip()
-    dest = (m.group(2) or "").strip()
+    origin = _clean_poi_token((m.group(1) or "").strip())
+    dest = _clean_poi_token((m.group(2) or "").strip())
     if origin in _POI_PAIR_STOP or dest in _POI_PAIR_STOP:
         return "", ""
     if len(origin) < 2 or len(dest) < 2:
@@ -460,6 +506,63 @@ def _has_outside_cue(q: str) -> bool:
     return bool(re.search(r"(?:附近|周边|周围|旁边|机场外|出机场|出航站楼)", q))
 
 
+# 16日测试问题：安检/携带类问句（打火机、充电宝、液体、锂电池…）是民航全国统一规定，
+# 不该交给闲聊自由发挥（实测 chat 把「打火机」答成可以随身携带，与规定相反）。
+# 命中后走机场静态能力，没有机场码时由 GEN 通用规则兜底作答。
+_SECURITY_POLICY_RE = re.compile(
+    r"(?:能带|可带|可以带|能不能带|可不可以带|让带|允许带|带上飞机|带上机|随身带|随身携带|"
+    r"托运|过安检|安检|违禁|禁带|禁止携带|限制携带|液体|充电宝|锂电池|打火机|火柴|"
+    r"刀具|剪刀|喷雾|酒精|电子烟|烟弹)"
+)
+# 只有和「带/托运/安检」这类动作同现才算携带规定，纯设施问句（「机场有充电宝吗」）不算。
+_SECURITY_POLICY_ACTION_RE = re.compile(
+    r"(?:带|携带|托运|安检|禁|允许|限制|能不能|可不可以)"
+)
+
+
+def _is_security_policy_query(q: str) -> bool:
+    # 16日测试问题：联程/中转的行李直挂、重新托运是转机流程问题，
+    # 不是违禁品目录问题（实测被 GEN 安检规定整篇抢答）。
+    if re.search(r"(?:联程|中转|转机|直挂)", str(q or "")):
+        return False
+    return bool(
+        _SECURITY_POLICY_RE.search(q) and _SECURITY_POLICY_ACTION_RE.search(q)
+    )
+
+
+# 16日测试问题：机场基础事实问句（代码、几个机场、机场间区别/怎么选）。
+# 这类问句既没有航站业务词，也没有景点/攻略词，规则零命中后被闲聊接走，
+# 实测答错码（双流说成 TFU）或干脆「没太接住」。统一归到机场静态能力，
+# 由 airport_facts 用 airport_kb 的硬事实作答。
+_AIRPORT_FACT_CODE_RE = re.compile(
+    r"(?:代码|三字码|iata|IATA|机场码)"
+)
+_AIRPORT_FACT_COUNT_RE = re.compile(
+    r"(?:几个|几座|哪些|都有哪|有几家?)\s*(?:机场|航站楼)"
+)
+_AIRPORT_FACT_COMPARE_RE = re.compile(
+    r"(?:区别|差别|不同|对比|哪个好|怎么选|该选|选哪)"
+)
+_AIRPORT_FACT_NOUN_RE = re.compile(r"(?:机场|航站楼|[A-Z]{3}\b)")
+
+
+def _is_airport_fact_query(q: str) -> bool:
+    """机场基础事实：代码/数量/对比。带航站业务词或行程词时不算（交给原能力）。"""
+    text = str(q or "")
+    if not _AIRPORT_FACT_NOUN_RE.search(text):
+        return False
+    if not (
+        _AIRPORT_FACT_CODE_RE.search(text)
+        or _AIRPORT_FACT_COUNT_RE.search(text)
+        or _AIRPORT_FACT_COMPARE_RE.search(text)
+    ):
+        return False
+    # 「T3 怎么去」「值机柜台在哪」这类是业务指引，不是机场名片事实。
+    if re.search(r"(?:怎么去|怎么走|怎么到|值机|安检|登机|柜台|行李|母婴|休息|停车)", text):
+        return False
+    return True
+
+
 # 天气线索：问天气时日期只是定语（「明天上海天气」），不该被 cap_datetime 吞掉。
 _WEATHER_CUE_RE = re.compile(
     r"(?:查(?:一?下)?天气|天气(?:怎么样|如何|好吗|咋样)?|气温|温度|会不会下雨|下不下雨|"
@@ -470,18 +573,100 @@ _LIGHT_TRAVEL_VERB_RE = re.compile(
     r"(?:打算|计划|准备|想|要)?(?:去|到|飞|玩|待|住|逛|游|走一趟|出差)"
 )
 
-# 景点/美食咨询：强线索本身就指向出行场景；弱线索（推荐/值得吗/怎么样）
-# 必须叠加旅行上下文，否则「推荐一本好看的书」也会被吞进 travel。
+# 景点/美食咨询：强线索本身就指向出行场景；弱线索（推荐/值得吗/怎么样/好玩）
+# 必须叠加旅行上下文，否则「推荐一本好看的书」「哈哈这个笑话太好玩了」
+# 也会被吞进 travel。
 _SPOT_STRONG_RE = re.compile(
     r"(?:景点|美食|必去|榜单|打卡|有什么好去处|有哪些景点|有什么景点|有什么好吃|"
-    r"好玩|适合带|带孩子|带小孩|带娃|亲子)"
+    r"适合带|带孩子|带小孩|带娃|亲子)"
 )
-_SPOT_WEAK_RE = re.compile(r"(?:推荐|值得去|值得吗|怎么样)")
+_SPOT_WEAK_RE = re.compile(r"(?:推荐|值得去|值得吗|怎么样|好玩|哪家|哪里方便|住哪|住哪里)")
+# 住宿类问句：即使只有「推荐住宿」「住哪里方便」也要落到 travel 咨询，
+# 不要求句中出现具体城市（城市由 STM 槽位补）。
+_LODGING_RE = re.compile(r"(?:住宿|住哪|住哪里|住在|落脚|过夜|住一晚|住哪个|酒店|民宿|宾馆|客栈)")
+# 夸奖/感谢/确认：本身是闲聊，不该因为没有业务能力就被澄清模板顶回。
+_PRAISE_CUE_RE = re.compile(
+    r"(?:好棒|真棒|太棒|棒极了|太好了|好啊|好呀|挺好的|不错|真好|挺好|很好|"
+    r"好厉害|太厉害|厉害了|辛苦了|谢谢|感谢|多谢|满意|喜欢|靠谱|贴心|给力|赞|绝了|完美|nice)"
+)
 # 弱线索的旅行上下文：旅行类名词（城市由 match_known_place 另判）。
 _SPOT_CONTEXT_RE = re.compile(
-    r"(?:餐厅|小吃|公园|博物馆|古镇|夜市|酒店|民宿|海边|沙滩|爬山|登山|景区|展馆|门票|"
+    r"(?:餐厅|小吃|公园|博物馆|古镇|夜市|酒店|民宿|住宿|宾馆|客栈|海边|沙滩|爬山|登山|景区|展馆|门票|"
     r"一日游|两日游|三日游|几天|行程|攻略|旅游|旅行|度假)"
 )
+# 抽象地理场景词（海边/山上/草原…）：属于旅行语境，但**不算**「旅行名词」，
+# 以免「推荐一本关于草原的书」被当作旅行对象。
+_GEO_SCENE_RE = re.compile(
+    r"(?:海边|海滩|海滨|海岛|岛上|山上|山里|山区|草原|湖边|湖畔|雪山|沙漠|戈壁|森林|湿地|温泉|乡村|村庄)"
+)
+
+# 非旅行推荐对象：书/电影/歌/游戏……「推荐」后跟这些词时，领域由**对象**决定。
+# 不能因为句子里出现城市名、或上一轮聊过旅游，就把「推荐一本好看的书」
+# 判成景点咨询（用户的问题根本没人看）。
+_NON_TRAVEL_RECO_OBJECT_RE = re.compile(
+    r"(?:书|书籍|小说|绘本|漫画|电影|影片|电视剧|美剧|综艺|番剧|动漫|动画|"
+    r"歌|歌曲|音乐|专辑|乐队|歌手|播客|游戏|手游|软件|app|应用|手机|电脑|耳机|"
+    r"相机|纪录片|博主|视频|教程|课程|文章|论文)",
+    re.IGNORECASE,
+)
+# 旅行名词（含强线索里的景点/美食等）：有它时对象词不再覆盖旅行判定。
+_TRAVEL_NOUN_RE = re.compile(
+    _SPOT_CONTEXT_RE.pattern
+    + r"|景点|景区|旅游|旅行|攻略|行程|美食|机票|航班|机场|酒店|民宿|亲子|带娃|书店|图书馆"
+)
+# 指代式追问：「那推荐几个」「还有别的吗」——上下文只在此时参与判定。
+_REFERENTIAL_CUE_RE = re.compile(
+    r"(?:那|还有|再|这几个|那些|上面|刚才|刚说|继续|别的|其他|之前)"
+)
+
+
+def non_travel_reco_object(query: str) -> bool:
+    """本轮问的是非旅行对象（书/电影/歌…）且没有任何旅行名词。"""
+    q = str(query or "")
+    return bool(_NON_TRAVEL_RECO_OBJECT_RE.search(q)) and not _TRAVEL_NOUN_RE.search(q)
+
+# 裸「安排」不是行程规划：「这个安排不错」「安排得挺好」都是闲聊评价。
+# 只有与出行语境同现才算 cap_travel_guide（「帮我安排一下杭州三天行程」）。
+_PLAN_STRONG_RE = re.compile(r"(?:规划|制定|设计|怎么走|路线|行程|攻略)")
+_PLAN_ARRANGE_RE = re.compile(r"安排")
+_PLAN_CONTEXT_RE = re.compile(
+    r"(?:去|到|玩|游|逛|出发|天|日游|城市|景点|景区|机票|航班|酒店|旅游|旅行|度假|"
+    r"自由行|行程|攻略|路线|几天|\d+\s*日游)"
+)
+_GUIDE_RULE_RE = re.compile(
+    r"(?:攻略|行程|路线|规划|计划|怎么玩|自由行|一日游|两日游|三日游|多日游|\d+\s*日游|几天)"
+)
+
+# 玩笑/情绪类闲聊：这类词出现且本轮没有旅行语境时，剔除 travel 家族的裸词命中。
+# 只作负向排除，不新增能力；有机场线索、已知地名或续办帧时一律不排除。
+_CASUAL_CHITCHAT_RE = re.compile(
+    r"(?:笑话|段子|好笑|太逗|逗我|哈哈|嘿嘿|心情|心累|好累|难受|郁闷|失恋|"
+    r"吐槽|陪我聊|聊会儿|讲个|开个玩笑)"
+)
+_TRAVEL_CAP_FAMILY = frozenset(
+    {CAP_TRAVEL_GUIDE, CAP_TRAVEL_SPOTS, CAP_POI_ROUTE, CAP_POI_NEARBY}
+)
+_BUSINESS_CAP_PREFIX = ("cap_travel", "cap_poi", "cap_airport", "cap_flight", "cap_transfer")
+
+
+def _is_casual_chitchat(q: str, slots: dict[str, Any] | None) -> bool:
+    """纯玩笑/情绪闲聊：命中闲聊词、且本轮没有可辨识的业务语境。"""
+    if not _CASUAL_CHITCHAT_RE.search(q):
+        return False
+    if _SPOT_CONTEXT_RE.search(q) or match_known_place(q):
+        return False
+    if _AIRPORT_CUE_RE.search(q):
+        return False
+    if slots:
+        cap = str(slots.get("pending_cap_id") or slots.get("cap_id") or "")
+        if cap.startswith(_BUSINESS_CAP_PREFIX):
+            return False
+        frame = slots.get("task_frame")
+        if isinstance(frame, dict) and str(frame.get("cap_id") or "").startswith(
+            _BUSINESS_CAP_PREFIX
+        ):
+            return False
+    return True
 
 
 def _has_spot_context(
@@ -491,11 +676,20 @@ def _has_spot_context(
 ) -> bool:
     """「推荐/值得吗」这类弱线索是否处在旅行语境里。
 
-    判据（任一即可）：句中有已知城市或旅行类名词；或上下文里已有 travel 任务帧
-    （用户在追问上一轮的攻略/景点，如「那推荐几个？」）。
+    - 句中已有旅行名词/已知城市：直接算旅行语境；
+    - 仅靠上下文（旧 travel 帧、历史攻略）时，只认**指代式追问**
+      （「那推荐几个？」）：本轮若带了新的非旅行对象（书/电影/歌），
+      领域由对象决定，上下文不得覆盖用户的问题。
     """
     if _SPOT_CONTEXT_RE.search(q) or match_known_place(q):
         return True
+    if non_travel_reco_object(q):
+        return False
+    # 抽象地理场景（海边/山上/草原…）：属于旅行语境，但当槽位/修饰词，不当城市。
+    if _GEO_SCENE_RE.search(q):
+        return True
+    if not _REFERENTIAL_CUE_RE.search(q):
+        return False
     if slots:
         cap = str(slots.get("pending_cap_id") or slots.get("cap_id") or "")
         if cap.startswith("cap_travel"):
@@ -599,18 +793,33 @@ def capability_scores(
         hits.append((91, CAP_FLIGHT_SEARCH))
 
     # 两点路径：A 到 B + 路程词，且不是行程规划。
+    # 「从A到B」本身（无路程词）也是路径请求：「从双流机场到天府机场的交通」
+    # 「从机场出发去春熙路」都归 cap_poi_route，不落到 aviation/澄清。
     poi_origin, poi_dest = extract_poi_pair(q)
     poi_route = bool(
         poi_origin
         and poi_dest
-        and _ROUTE_WORD_RE.search(q)
+        and (_ROUTE_WORD_RE.search(q) or _FROM_TO_CUE_RE.search(q))
         and not _GUIDE_STRONG_RE.search(q)
     )
     if poi_route:
         hits.append((90, CAP_POI_ROUTE))
+    elif (
+        _ROUTE_FOLLOWUP_RE.search(q)
+        and str((slots or {}).get("origin_poi") or "").strip()
+        and str((slots or {}).get("destination_poi") or "").strip()
+        and not _GUIDE_STRONG_RE.search(q)
+    ):
+        # 方式/耗时追问（「可以坐地铁吗」）沿用上一轮的 A→B，仍归路径规划：
+        # 交给 chat 会让模型编线路、时长和票价。
+        hits.append((86, CAP_POI_ROUTE))
 
     # 方案规划不等于查询具体航班；长线/多段规划由 travel guide 主导。
-    planning = bool(re.search(r"(?:规划|制定|安排|设计|怎么走|路线|行程|攻略)", q)) and not poi_route
+    # 裸「安排」不算规划，须叠加出行语境（「这个安排不错」是闲聊评价）。
+    planning = bool(
+        _PLAN_STRONG_RE.search(q)
+        or (_PLAN_ARRANGE_RE.search(q) and _PLAN_CONTEXT_RE.search(q))
+    ) and not poi_route
     if planning:
         hits.append((88, CAP_TRAVEL_GUIDE))
 
@@ -633,7 +842,7 @@ def capability_scores(
 
     # 4) 机场周边
     if re.search(r"(?:附近|周边|周围|旁边|机场外|出机场)", q) and (
-        re.search(r"(?:酒店|餐厅|吃饭|餐饮|美食|好吃的|小吃|吃点|饭|店|停车|住宿|过夜|便利店|超市|药店|医院|银行|ATM|购物|免税|咖啡|茶馆|酒吧|景点|公园)", q)
+        re.search(r"(?:酒店|餐厅|吃饭|餐饮|美食|好吃的|小吃|吃点|饭|店|停车|住宿|过夜|便利店|超市|药店|医院|银行|ATM|购物|购物中心|商场|商圈|逛街|免税|咖啡|茶馆|酒吧|景点|公园)", q)
         or (
             re.search(r"(?:有没有|哪有|哪里|哪家|找家|找个)", q)
             and re.search(r"(?:店|吃|饭|餐|小吃|面|粉)", q)
@@ -642,7 +851,9 @@ def capability_scores(
         hits.append((80, CAP_AIRPORT_NEARBY))
 
     airport_static_match = bool(re.search(r"(?:值机|安检|登机|行李|航站楼|候机|柜台|几号门|几号口|休息区|母婴室|洗手间|厕所|饮水机|插座|充电|贵宾|休息室|机场.{0,4}(?:距离|怎么走|怎么去|到市区))", q))
-    if airport_static_match:
+    # A→B 两点路径已由 cap_poi_route 接管时，不再判机场静态：
+    # 「双流机场怎么去天府机场」里的「机场怎么去」是路径，不是机场指引。
+    if airport_static_match and not poi_route:
         hits.append((75, CAP_AIRPORT_STATIC))
     # 泛称机场 + 业务名词：没点名哪个机场也是业务问（「机场停车一天多少钱」
     # 「机场轮椅服务怎么申请」），缺 airport_code 时由分诊固定追问「哪个机场」。
@@ -655,9 +866,19 @@ def capability_scores(
     )
     if transfer_policy_match:
         hits.append((76, CAP_AIRPORT_STATIC))
+    # 16日测试问题：安检/携带规定属全国统一政策 → 机场静态能力（缺机场码时走 GEN）。
+    if _is_security_policy_query(q):
+        hits.append((77, CAP_AIRPORT_STATIC))
+    # 16日测试问题：机场名片事实（三字码/几座机场/两场对比）→ 机场静态能力，
+    # 由 airport_facts 用机场库硬事实作答，不交给闲聊。
+    if _is_airport_fact_query(q):
+        hits.append((78, CAP_AIRPORT_STATIC))
 
     # 6) 行程规划（两点路径已由 cap_poi_route 接管时不再重复判 guide）
-    if not poi_route and re.search(r"(?:攻略|行程|路线|安排|规划|计划|怎么玩|自由行|一日游|两日游|三日游|多日游|\d+\s*日游|几天)", q):
+    if not poi_route and (
+        _GUIDE_RULE_RE.search(q)
+        or (_PLAN_ARRANGE_RE.search(q) and _PLAN_CONTEXT_RE.search(q))
+    ):
         hits.append((70, CAP_TRAVEL_GUIDE))
 
     # 7) 景点推荐：强线索直接命中；弱线索（推荐/值得吗/怎么样）需旅行上下文。
@@ -665,6 +886,13 @@ def capability_scores(
         _SPOT_WEAK_RE.search(q) and _has_spot_context(q, slots, history)
     ):
         hits.append((65, CAP_TRAVEL_SPOTS))
+    # 7b) 住宿咨询：不必带城市（沿用 STM 槽位），但纯「酒店」名词句不硬判。
+    if _LODGING_RE.search(q) and (
+        _SPOT_WEAK_RE.search(q)
+        or re.search(r"(?:有没有|有什么|哪里|哪家|怎么选|选哪|方便|预算|便宜|安静|位置)", q)
+        or match_known_place(q)
+    ):
+        hits.append((64, CAP_TRAVEL_SPOTS))
 
     # 8) 日期时间：强日期词直接命中；弱日期词（今天/明天）需去掉日期与客套词后
     #    几乎没有剩余内容（「今天几号」算，「今天心情不太好」不算）。
@@ -684,6 +912,12 @@ def capability_scores(
     # 10) 闲聊/身份
     if re.search(r"(?:你|您|途途).{0,6}(?:是谁|叫什么|干嘛|做什么|干什么|干啥|自己|是.*助手|是机器人吗)|(?:介绍一下)?(?:你|您)自己|自我介绍|有什么功能|你会什么", q):
         hits.append((50, CAP_CHAT))
+    # 10b) 夸奖/感谢/确认类短句：本身就是闲聊，给 chat 一个落点，
+    #      避免 route=travel 但零能力时落到固定澄清模板。
+    if _PRAISE_CUE_RE.search(q) and not (
+        _SPOT_CONTEXT_RE.search(q) or _GUIDE_RULE_RE.search(q) or _AIRPORT_CUE_RE.search(q)
+    ):
+        hits.append((45, CAP_CHAT))
 
     # 航班号 → 单班动态；中转结构排除，避免把双航班问题误发单班查询
     fnum = _extract_flight_no(q)
@@ -714,6 +948,16 @@ def capability_scores(
     # 互斥：问天气时日期只是定语（「明天上海天气」），由 weather 回答
     if _WEATHER_CUE_RE.search(q):
         hits = [h for h in hits if h[1] != CAP_DATETIME]
+
+    # 玩笑/情绪闲聊的负向排除：无旅行语境时，裸词（好玩/安排/推荐…）不该
+    # 把「哈哈这个笑话太好玩了」这类话拉进 travel 追问城市。
+    if _is_casual_chitchat(q, slots):
+        hits = [h for h in hits if h[1] not in _TRAVEL_CAP_FAMILY]
+
+    # 非旅行推荐对象（书/电影/歌/游戏…）：领域由对象决定。
+    # 句中没有任何旅行名词时，不因城市槽/旧 travel 帧/历史攻略而判成景点咨询。
+    if non_travel_reco_object(q):
+        hits = [h for h in hits if h[1] not in _TRAVEL_CAP_FAMILY]
 
     best: dict[str, int] = {}
     for w, cid in hits:

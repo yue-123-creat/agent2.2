@@ -47,6 +47,14 @@ _GUIDE_RESUME_CUE_RE = re.compile(
     r"不是.{0,12}而是|应该是"
 )
 
+# 「第N天/第N日」指向已生成攻略里的某一天：复述或局部重排，而不是新任务。
+_DAY_REF_CUE_RE = re.compile(r"第\s*[一二三四五六七八九十两\d]+\s*[天日]")
+# 第N天 + 这些词 = 局部重排；否则只是复述/追问。
+_DAY_REWORK_CUE_RE = re.compile(
+    r"(?:重新规划|重新安排|重新排|重排|重做|改成|改为|换成|换一下|换个|调整|修改|"
+    r"不要|去掉|删除|取消|增加|加上|补充|再安排)"
+)
+
 # 显式换题话术
 _TOPIC_SWITCH_CUE_RE = re.compile(
     r"(?:换个地方|换个目的地|换个城市|换条线路|先不聊这个|不聊这个了|"
@@ -300,6 +308,12 @@ def _is_empty_value(v: Any) -> bool:
 def is_trip_origin_not_terminal_depart(query: str) -> bool:
     """旅游出发纠错 / 联程飞，且无航站流程线索 → 勿走「国内出发乘机」航空答。"""
     q = query or ""
+    # 16日测试问题：「充电宝能带上飞机吗」里的「带上…飞机」不是航段纠错，
+    # 安检/携带规定必须留在航空域（否则会被 travel 接走）。
+    from app.graph.capabilities import _is_security_policy_query
+
+    if _is_security_policy_query(q):
+        return False
     if has_airport_procedure_cue(q) or has_explicit_airport(q):
         return False
     if is_slot_fill_or_correction(q):
@@ -338,6 +352,25 @@ def prior_task_goal(slots: dict[str, Any] | None) -> str:
     return str((slots or {}).get("task_goal") or "").strip()
 
 
+def is_day_followup(raw_message: str) -> bool:
+    """「第三日去哪里」这类指向已生成攻略某一天的追问。"""
+    return bool(_DAY_REF_CUE_RE.search(raw_message or ""))
+
+
+def day_focus_from(raw_message: str) -> int | None:
+    from app.travel.query_intent import parse_day_reference
+
+    return parse_day_reference(raw_message or "")
+
+
+def day_scope_mode(raw_message: str) -> str:
+    """第N天轮次的作答范围：ask=复述该天；rework=重排该天（整份重出）。"""
+    raw = raw_message or ""
+    if not is_day_followup(raw):
+        return ""
+    return "rework" if _DAY_REWORK_CUE_RE.search(raw) else "ask"
+
+
 def is_guide_resume_priority(
     raw_message: str,
     prior_slots: dict[str, Any] | None,
@@ -365,7 +398,7 @@ def is_guide_resume_priority(
         prior.get("destination") or prior.get("city") or prior.get("play_nodes")
     ):
         return False
-    if not _GUIDE_RESUME_CUE_RE.search(raw):
+    if not (_GUIDE_RESUME_CUE_RE.search(raw) or is_day_followup(raw)):
         return False
     if has_airport_procedure_cue(raw) or has_explicit_airport(raw):
         return False
@@ -461,6 +494,22 @@ def continue_guide_normalized(
         else:
             bits.append("仍完整输出逐日行程")
         return "，".join(bits)
+    # 第N天追问：「第三日去哪里」要复述那天，不是重新规划整份；只有带重排词才整份重出。
+    day_ref = day_focus_from(raw_message)
+    if day_ref is not None and is_day_followup(raw_message):
+        mode = day_scope_mode(raw_message)
+        play_nodes = (prior_slots or {}).get("play_nodes")
+        node_bits = ""
+        if isinstance(play_nodes, list) and play_nodes:
+            node_bits = "、".join(str(x).strip() for x in play_nodes if str(x).strip())[:80]
+        bits = [f"用户问的是已给攻略的第{day_ref}天"]
+        if node_bits:
+            bits.append(f"已知游玩节点序列为{node_bits}")
+        if mode == "rework":
+            bits.append(f"请整份重出{dest or ''}攻略，只重排第{day_ref}天的游玩节点与时段安排，其余天保持原样")
+        else:
+            bits.append(f"请只复述并细化第{day_ref}天的行程（上午/下午/晚上与实用提示），不要整份重排，也不要改变总天数")
+        return "，".join(b for b in bits if b)
     if goal:
         bits.append(f"重新规划{goal}")
     elif dest:
@@ -563,6 +612,9 @@ def apply_sticky_travel_guide(
         topic_switch = False
         tags.append("guide_resume_priority")
     play_reset = is_play_style_reset(raw_message)
+    # 第N天轮次：重排只限那一天，不能整帧清节点（其余天要保留）。
+    if is_day_followup(raw_message):
+        play_reset = False
     sticky = should_sticky_travel_guide(
         prior_slots=prior_slots, raw_message=raw_message, route=route
     )
@@ -675,14 +727,28 @@ def apply_sticky_travel_guide(
         out_slots.pop("task_goal", None)
         patch = merge_slots_patches(patch, {"$clear": ["task_goal"]})
 
-    # 攻略任务写入/保留 trip_days，供 travel 收尾强制逐日版式
-    if task_type == TASK_TRAVEL_GUIDE:
+    # 攻略任务写入/保留 trip_days，供 travel 收尾强制逐日版式。
+    # 第N天轮次是定向操作：总天数一律沿用旧帧，禁止把「第三天」当成「总共3天」。
+    day_ref = day_focus_from(raw_message)
+    if task_type == TASK_TRAVEL_GUIDE and day_ref is not None:
+        prior_days = int((prior_slots or {}).get("trip_days") or 0)
+        if prior_days >= 2:
+            out_slots["trip_days"] = prior_days
+            patch["trip_days"] = prior_days
+        out_slots["day_focus"] = day_ref
+        out_slots["day_scope_mode"] = day_scope_mode(raw_message)
+        patch["day_focus"] = day_ref
+        patch["day_scope_mode"] = out_slots["day_scope_mode"]
+    elif task_type == TASK_TRAVEL_GUIDE:
         days = _trip_days_from_slots_or_text(
             out_slots, task_goal, normalized_query, raw_message
         )
         if days >= 2:
             out_slots["trip_days"] = days
             patch["trip_days"] = days
+        if "day_focus" in out_slots:
+            out_slots.pop("day_focus", None)
+            patch = merge_slots_patches(patch, {PATCH_CLEAR_KEY: ["day_focus", "day_scope_mode"]})
 
     return route, route_confidence, normalized_query, out_slots, patch, tags
 
@@ -699,6 +765,9 @@ _TRAVEL_FRAME_KEYS = (
     "play_nodes",
     "task_goal",
     "task_type",
+    "day_focus",
+    "day_scope_mode",
+    "itinerary_days",
 )
 
 

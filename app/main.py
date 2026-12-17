@@ -23,6 +23,11 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+# uvicorn 只管自己的 logger；不配置根 logger 时业务 INFO 日志会被丢弃（只剩 WARNING 经 lastResort 漏出）。
+logging.basicConfig(
+    level=str(settings.log_level or "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
 Path(settings.data_dir, "logs").mkdir(parents=True, exist_ok=True)
 

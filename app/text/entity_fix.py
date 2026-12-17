@@ -36,6 +36,13 @@ _GEO_SUFFIX_RE = re.compile(r"^(?:市|区|县|省|站|机场|国际机场|古镇
 _NEGATION_PREFIX_RE = re.compile(r"(?:不是|不去|不到|不要|没有|无需|别|不想|并非|而非)\s*$")
 _NEGATION_LOOKBACK = 6
 
+# 16日测试问题：机场类纠错的最小证据：纠正目标 ≥3 字，或原片段自带地理后缀。
+# 两字机场名（连城/果洛/奇台）与常用词同音碰撞面太大（联程→连城、划路→果洛、
+# 期能→奇台），宁可漏纠也不静默改写用户原话。
+_AIRPORT_MIN_TARGET_LEN = 3
+# 16日测试问题：只认机场专属后缀做前缀判断：「有什么区别」的「区」不算地理后缀。
+_AIRPORT_SUFFIX_PREFIX_RE = re.compile(r"^(?:国际机场|机场|航站楼|T\s*[123])")
+
 # 太泛的名字不能作为纠正目标（「机场」本身不是实体）。
 _GENERIC_NAMES = frozenset({"机场", "国际机场", "航站楼", "出发层", "到达层"})
 
@@ -256,6 +263,15 @@ def _kind_allowed(kind: str, text: str, after: str) -> bool:
     return bool(_TRAVEL_CONTEXT_RE.search(text) or _GEO_SUFFIX_RE.match(after or ""))
 
 
+def _airport_target_grounded(fixed: str, raw: str, after: str) -> bool:
+    """16日测试问题：机场类纠正目标的证据门槛：≥3 字，或原片段紧跟机场专属后缀（红桥机场）。"""
+    if len(fixed) >= _AIRPORT_MIN_TARGET_LEN:
+        return True
+    return bool(_AIRPORT_SUFFIX_PREFIX_RE.match(after or "")) or raw.endswith(
+        ("机场", "航站楼")
+    )
+
+
 @dataclass
 class EntityFixResult:
     """一轮纠正的完整结果。
@@ -347,6 +363,11 @@ def analyze_entities(
                     continue
                 global_start = run_start + i
                 if _in_negation(src, global_start):
+                    continue
+                # 16日测试问题：机场类两字目标必须自带地理后缀才算证据（防常用词同音误伤）。
+                if kind == "airport" and not _airport_target_grounded(
+                    fixed, w, run[i + L :]
+                ):
                     continue
                 if strict_context and not _kind_allowed(kind, src, run[i + L :]):
                     continue

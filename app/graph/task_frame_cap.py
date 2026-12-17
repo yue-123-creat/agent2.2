@@ -30,6 +30,19 @@ def calculate_missing_slots(intent: str, slots: dict[str, Any] | None) -> list[s
 
             if is_flight_duration_query(str(values.get("query") or "")):
                 continue
+        if key == "airport_code" and intent == "cap_airport_static":
+            # 16日测试问题：安检/携带规定由 GEN 通用规则作答，无机场码不算缺槽。
+            from app.graph.capabilities import (
+                _is_airport_fact_query,
+                _is_security_policy_query,
+            )
+
+            _q = str(values.get("query") or "")
+            if _is_security_policy_query(_q):
+                continue
+            # 16日测试问题：机场名片事实（代码/几座机场/对比）同样由机场库作答。
+            if _is_airport_fact_query(_q):
+                continue
         v = values.get(key)
         if v is None or (isinstance(v, str) and not v.strip()):
             missing.append(key)

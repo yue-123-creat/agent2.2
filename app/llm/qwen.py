@@ -4,6 +4,8 @@ import asyncio
 import inspect
 import json
 import re
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -26,12 +28,111 @@ async def with_soft_deadline(awaitable: Awaitable[Any], seconds: float, *, label
         raise QwenError(f"soft deadline {seconds:g}s exceeded: {label or 'llm'}") from exc
 
 
+class ProgressGuard:
+    """记录最近一次进展（流式 token）的时间，供进度看门狗判断是否卡住。"""
+
+    __slots__ = ("last", "touched")
+
+    def __init__(self) -> None:
+        self.last = time.monotonic()
+        self.touched = False
+
+    def touch(self) -> None:
+        self.last = time.monotonic()
+        self.touched = True
+
+    def wrap(self, cb: Callable[[str], Awaitable[None] | None] | None) -> Callable[[str], Awaitable[None] | None]:
+        """包一层回调：每次增量先记进展，再转给原回调（原回调可为空/同步/异步）。"""
+
+        def _inner(delta: str) -> Awaitable[None] | None:
+            self.touch()
+            return cb(delta) if cb is not None else None
+
+        return _inner
+
+
+async def with_progress_deadline(
+    awaitable: Awaitable[Any],
+    *,
+    first_seconds: float,
+    idle_seconds: float,
+    guard: ProgressGuard | None = None,
+    total_seconds: float = 0,
+    label: str = "",
+) -> Any:
+    """进度看门狗：首 token 前最多等 first_seconds；开始出字后只要持续有进展就不掐，
+    连续 idle_seconds 无新 token 才取消并抛 QwenError。
+
+    - 不设 total_seconds（默认 0）时总时长不受此函数限制（仍受外层 branch timeout）。
+    - 非流式调用没有进展信号，等价于 first_seconds 的软截止。
+    """
+    g = guard or ProgressGuard()
+    task = asyncio.ensure_future(awaitable)
+    started = time.monotonic()
+    try:
+        while True:
+            now = time.monotonic()
+            limit = idle_seconds if g.touched else first_seconds
+            if total_seconds > 0:
+                left = total_seconds - (now - started)
+                if left <= 0:
+                    raise QwenError(
+                        f"soft deadline {total_seconds:g}s exceeded: {label or 'llm'}"
+                    )
+                limit = min(limit, left) if limit > 0 else left
+            if limit <= 0:
+                return await task
+            wait = limit - (now - g.last)
+            if wait <= 0:
+                raise QwenError(
+                    f"no progress for {limit:g}s: {label or 'llm'}"
+                )
+            try:
+                return await asyncio.wait_for(asyncio.shield(task), timeout=wait)
+            except TimeoutError:
+                if task.done():
+                    return task.result()
+                # 超时后回到循环：若期间有新 token（guard.last 前移）则继续等，
+                # 否则下一轮 wait<=0 立即抛错。
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
 class QwenClient:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.model = settings.qwen_chat_model
         self.base_url = settings.qwen_base_url.rstrip("/")
         self.api_key = settings.dashscope_api_key
+        # 共享 AsyncClient：复用 keep-alive 连接，省掉每次往返的 TLS 握手。
+        # 绑定创建时的事件循环；换循环（测试里 asyncio.run）时重建。
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+        self._client_lock = threading.Lock()
+
+    def _async_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        with self._client_lock:
+            if (
+                self._client is None
+                or self._client.is_closed
+                or self._client_loop is not loop
+            ):
+                self._client = httpx.AsyncClient(timeout=self._http_timeout())
+                self._client_loop = loop
+            return self._client
+
+    async def aclose(self) -> None:
+        with self._client_lock:
+            client, self._client = self._client, None
+            self._client_loop = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     @property
     def configured(self) -> bool:
@@ -52,8 +153,7 @@ class QwenClient:
             raise QwenError("DASHSCOPE_API_KEY not configured")
         url = f"{self.base_url}/chat/completions"
         try:
-            async with httpx.AsyncClient(timeout=self._http_timeout()) as client:
-                resp = await client.post(url, headers=self._headers(), json=payload)
+            resp = await self._async_client().post(url, headers=self._headers(), json=payload)
         except httpx.TimeoutException as exc:
             raise QwenError(f"Qwen timeout: {type(exc).__name__}") from exc
         except httpx.HTTPError as exc:
@@ -138,40 +238,39 @@ class QwenClient:
         tokens_in = 0
         tokens_out = 0
         try:
-            async with httpx.AsyncClient(timeout=self._http_timeout()) as client:
-                async with client.stream("POST", url, headers=self._headers(), json=payload) as resp:
-                    if resp.status_code >= 400:
-                        body = (await resp.aread())[:300].decode("utf-8", errors="replace")
-                        raise QwenError(f"Qwen HTTP {resp.status_code}: {body}")
-                    async for line in resp.aiter_lines():
-                        if not line:
-                            continue
-                        if line.startswith(":"):
-                            continue
-                        if not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        usage = chunk.get("usage") or {}
-                        if usage:
-                            tokens_in = int(usage.get("prompt_tokens") or tokens_in or 0)
-                            tokens_out = int(usage.get("completion_tokens") or tokens_out or 0)
-                        choices = chunk.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = (choices[0].get("delta") or {}).get("content") or ""
-                        if not delta:
-                            continue
-                        parts.append(delta)
-                        if on_token is not None:
-                            maybe = on_token(delta)
-                            if inspect.isawaitable(maybe):
-                                await maybe
+            async with self._async_client().stream("POST", url, headers=self._headers(), json=payload) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread())[:300].decode("utf-8", errors="replace")
+                    raise QwenError(f"Qwen HTTP {resp.status_code}: {body}")
+                async for line in resp.aiter_lines():
+                    if not line:
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    usage = chunk.get("usage") or {}
+                    if usage:
+                        tokens_in = int(usage.get("prompt_tokens") or tokens_in or 0)
+                        tokens_out = int(usage.get("completion_tokens") or tokens_out or 0)
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = (choices[0].get("delta") or {}).get("content") or ""
+                    if not delta:
+                        continue
+                    parts.append(delta)
+                    if on_token is not None:
+                        maybe = on_token(delta)
+                        if inspect.isawaitable(maybe):
+                            await maybe
         except httpx.TimeoutException as exc:
             raise QwenError(f"Qwen stream timeout: {type(exc).__name__}") from exc
         except httpx.HTTPError as exc:
@@ -202,7 +301,7 @@ class QwenClient:
         tokens_out = 0
         tool_trace: list[dict[str, Any]] = []
 
-        rounds = max(1, max_rounds)
+        rounds = max(0, int(max_rounds))
         for i in range(rounds):
             payload: dict[str, Any] = {
                 "model": self.model,

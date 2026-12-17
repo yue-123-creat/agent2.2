@@ -321,6 +321,21 @@ def _slots_ok(slots: dict[str, Any] | None, cap_id: str) -> list[str]:
 
             if is_flight_duration_query(str(s.get("query") or "")):
                 continue
+        if cap_id == "cap_airport_static" and sk == "airport_code":
+            # 16日测试问题：安检/携带规定属全国统一政策，无机场码时由 GEN 通用规则
+            # 作答，不再追问「哪个机场」。
+            from app.graph.capabilities import (
+                _is_airport_fact_query,
+                _is_security_policy_query,
+            )
+
+            _q = str(s.get("query") or "")
+            if _is_security_policy_query(_q):
+                continue
+            # 16日测试问题：机场名片事实（代码/几座机场/对比）由机场库直接作答，
+            # 城市级问句（「成都有几个机场」）不该因为没锁定单一机场而追问。
+            if _is_airport_fact_query(_q):
+                continue
         if not s.get(sk):
             missing.append(sk)
     return missing
@@ -386,12 +401,15 @@ def build_triage_ticket(
     preferred_cap: str | None = None,
     llm_tasks: list[dict[str, Any]] | None = None,
     force_caps: list[str] | None = None,
+    route: str | None = None,
 ) -> TriageTicket:
     """按能力造任务列表。
 
     `llm_tasks`：Ingest LLM 输出并经 `parse_llm_tasks` 校验过的任务
     （[{cap_id, role, slots}]）。给了就用它定任务次序与主任务，
     槽位仍由代码 `_args_for` 从问句/STM 抽取。
+    `route`：路由层本轮定案的支线。route=chat 且规则没判出强业务能力时，
+    分诊锁死 cap_chat，不再被旧帧/LLM 任务列表重判回业务。
     """
     q = str(query or "").strip()
     slots = dict(slots or {})
@@ -403,6 +421,8 @@ def build_triage_ticket(
 
     caps = match_capabilities_by_clause(q, slots=slots, history=history)
     caps = [c for c in caps if c != "cap_clarify"]
+    # 确定性规则结果：route 权威判定只认它，不被 force_caps / 续办偏好 / LLM 任务改写。
+    rule_caps = list(caps)
     if force_caps:
         # 路由层已定案的能力（如轻量 travel 兜底）优先，其余命中按原序跟随。
         forced = [c for c in force_caps if c and c != "cap_clarify"]
@@ -430,6 +450,33 @@ def build_triage_ticket(
             if cap:
                 llm_roles[cap] = str(t.get("role") or "subquery")
                 llm_slots[cap] = dict(t.get("slots") or {})
+    # 路由层已定案进 chat 支线 → 分诊不得再按问句/旧帧/LLM 任务重判回业务。
+    # 例外：规则本身判出了强业务能力（如点名机场、具体航班号），此时规则优先，
+    # 避免 Ingest LLM 一次误判把真实业务问句丢给闲聊。
+    if route == "chat" and not [
+        c for c in rule_caps if c not in ("cap_chat", "cap_datetime")
+    ]:
+        caps = ["cap_chat"]
+        llm_roles = {}
+        llm_slots = {}
+    # 零能力但不是纯闲聊对象：只要有地名/机场/攻略/景点语境，仍按澄清处理；
+    # 否则（「你安排的好好啊」「哈哈」这类）交给 chat agent 自然接话，
+    # 不再用固定澄清模板把用户顶回去。
+    if not caps:
+        from app.graph.capabilities import (
+            _AIRPORT_CUE_RE,
+            _GUIDE_RULE_RE,
+            _SPOT_CONTEXT_RE,
+            match_known_place,
+        )
+
+        if not (
+            match_known_place(q)
+            or _GUIDE_RULE_RE.search(q)
+            or _SPOT_CONTEXT_RE.search(q)
+            or _AIRPORT_CUE_RE.search(q)
+        ):
+            caps = ["cap_chat"]
     if not caps:
         ticket.clarify = (
             "这句我没太接住，方便换个说法吗？您可以直接问我："
@@ -581,17 +628,37 @@ def _args_for(
         for k in ("airport_code", "airport_name"):
             if slots.get(k):
                 out[k] = slots[k]
+        # 槽位没给机场时从问句里认（「双流机场有没有充电的地方」不该再追问哪个机场）。
+        # 只在确实提到具体机场时补；泛称「机场」仍让分诊追问。
+        if not out.get("airport_code"):
+            from app.aviation.service import _match_airport_in_text
+
+            # 机场语境门控：本 cap 已由机场类问句命中，require_cue 防「东郊」这类裸别名。
+            named = _match_airport_in_text(q, require_cue=True)
+            if named:
+                out["airport_code"] = str(named).upper()
     if cap in ("cap_travel_guide", "cap_travel_spots"):
         for k in ("city", "destination", "spot", "origin", "waypoints"):
             if slots.get(k):
                 out[k] = slots[k]
+        # 16日测试问题：问句里已有城市却因槽位写在不同键而追问
+        # （「成都值得去的景点」缺 city、「成都5天怎么安排」缺 destination）。
+        # 同一份地名，city 与 destination 互为兜底，不重复追问。
+        from app.graph.capabilities import match_known_place
+
+        place = match_known_place(q)
+        if place:
+            out.setdefault("city", place)
+            out.setdefault("destination", place)
     if cap == "cap_poi_route":
         # 起点/终点：槽位优先，缺失时用本轮问句结构解析补上（「从A到B」）
         from app.graph.capabilities import extract_poi_pair
 
         o, d = extract_poi_pair(q)
         for k, parsed in (("origin_poi", o), ("destination_poi", d)):
-            v = slots.get(k) or parsed
+            # 本轮问句解析出的 A→B 优先于 STM/挂起帧里的旧起终点：
+            # 「浦东机场T2怎么去虹桥机场」不能被上一轮的「双流→天府」覆盖。
+            v = parsed or slots.get(k)
             if v:
                 out[k] = v
         for k in ("city", "mode"):

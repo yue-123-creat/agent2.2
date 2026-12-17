@@ -1201,6 +1201,26 @@ async def _answer_aviation_inner(
             slots_patch={},
         )
 
+    # 16日测试问题：机场名片事实（三字码/几座机场/两场区别怎么选）→ 用机场库
+    # 硬事实确定性作答，不交给闲聊（实测会编错码），也不查票。
+    from app.aviation.airport_facts import answer_airport_fact
+    from app.graph.capabilities import _is_airport_fact_query
+
+    if _is_airport_fact_query(q):
+        fact_text = answer_airport_fact(q, _load_airport_kb_rows())
+        if fact_text:
+            flags.append("airport_fact_direct")
+            return SubgraphResult(
+                answer=fact_text,
+                entities=[],
+                constraints=[],
+                sources=[],
+                confidence=0.85,
+                domain_flags=flags,
+                slots_patch={},
+                commit_tier=None,
+            )
+
     hardness = classify_aviation_hardness(q)
     flags.append(f"aviation_hardness:{hardness}")
     mention = extract_airport_mention(q)
@@ -1229,6 +1249,25 @@ async def _answer_aviation_inner(
         slot_cat = str(slots.get("category") or slots.get("service_category") or "").strip()
         if slot_cat:
             cat = cat or infer_category(slot_cat) or slot_cat
+    # 16日测试问题：安检/携带规定（打火机、充电宝…）即使没点名机场，也按 policy 查。
+    # 未点名机场时交给下方 GEN 通用规则作答，绝不能让闲聊自由发挥（实测答反规定）。
+    _security_policy = False
+    try:
+        from app.graph.capabilities import _is_security_policy_query
+
+        _security_policy = _is_security_policy_query(q)
+    except Exception:  # pragma: no cover - 能力模块不可用时不改旧行为
+        _security_policy = False
+    if _security_policy:
+        # GEN 里只有 policy/emergency 两类内容：「托运」「充电」会被 infer_category
+        # 判成 checkin/facility，对通用规则检索是错的分类，必须归到 policy。
+        if not code or code == "GEN":
+            cat = "policy"
+        else:
+            cat = cat or "policy"
+        if not code:
+            code = "GEN"
+            code_src = "general_rule"
 
     rows = _load_airport_kb_rows()
     in_kb = bool(code) and _airport_code_in_kb(code, rows)
@@ -1311,10 +1350,16 @@ async def _answer_aviation_inner(
         if code and (cat or "") in GENERAL_RULE_TOPICS:
             flags.append("airport_kb_miss")
             flags.append(f"general_rule_candidate:{cat}")
+            # 16日测试问题：未点名机场的安检/携带问句用 GEN 兜底，
+            # 机场标签不能显示成「GEN 机场」。
             gen_text, gen_diag = await run_airport_static_async(
                 q,
                 airport_code=code,
-                airport_label=mention or _airport_label(code, slots),
+                airport_label=(
+                    "全国通用安检规定"
+                    if code_src == "general_rule"
+                    else mention or _airport_label(code, slots)
+                ),
                 category=cat or "",
                 search_query=q,
                 qwen=qwen,
@@ -1331,7 +1376,9 @@ async def _answer_aviation_inner(
                     sources=sources,
                     confidence=0.6,
                     domain_flags=flags,
-                    slots_patch=slots_out,
+                    # 16日测试问题：通用规则路径在 slots_out 定义之前返回。
+                    # 不把 GEN 写进机场槽（会污染后续轮次），只回正文。
+                    slots_patch={},
                     commit_tier="T3_derived",
                 )
             flags.append("general_rule_no_hit")

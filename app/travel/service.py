@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import random
 import re
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.config import get_settings
+from app.graph.capabilities import non_travel_reco_object
 from app.intent_guards import is_identity_or_capability_query
-from app.llm.qwen import QwenClient, QwenError, with_soft_deadline
+from app.llm.qwen import (
+    ProgressGuard,
+    QwenClient,
+    QwenError,
+    with_progress_deadline,
+    with_soft_deadline,
+)
 from app.persona_guard import SAFETY_LEGAL_BASELINE
 from app.memory.context import build_llm_context_text
 from app.models import Entity, Source, SubgraphResult
@@ -36,6 +45,17 @@ from app.travel.itinerary import (
     plan_structured_itinerary,
 )
 from app.travel.knowledge import KnowledgeSource, search_attractions, search_regions
+from app.travel.common import (
+    address_of,
+    duration_of,
+    intro_of,
+    item_lat_lng,
+    opening_of,
+    resolve_source,
+    ticket_of,
+    tips_of,
+    transport_of,
+)
 from app.travel.discovery import looks_overseas
 # 三个 travel agent：路径/咨询在各自模块；service 作门面与行程流程。
 from app.travel.route_service import answer_travel_route
@@ -79,6 +99,27 @@ from app.travel.soft_guide import (
 
 logger = logging.getLogger(__name__)
 
+
+class _StageTimer:
+    """分阶段墙钟打点：每段耗时与总耗时落到一条日志，便于定位长尾在检索/预取/LLM/组装哪一段。"""
+
+    __slots__ = ("label", "_start", "_last", "stages")
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self._start = self._last = time.perf_counter()
+        self.stages: list[tuple[str, float]] = []
+
+    def mark(self, stage: str) -> None:
+        now = time.perf_counter()
+        self.stages.append((stage, now - self._last))
+        self._last = now
+
+    def log(self) -> None:
+        total = time.perf_counter() - self._start
+        parts = " ".join(f"{name}={ms * 1000:.0f}ms" for name, ms in self.stages)
+        logger.info("travel stages [%s] total=%.0fms %s", self.label, total * 1000, parts)
+
 TokenCallback = Callable[[str], Awaitable[None] | None]
 
 # 旅游支线独立收尾：灵活口语，不整段粘贴检索卡；图片由接口 images 字段展示
@@ -120,10 +161,12 @@ TRAVEL_REPLY_SYSTEM = (
 5. 适量 emoji（🗺️📖🏔️🍜🍵☀️🌙）：行程总标题行尽量带 1 个；天气/穿衣可用 ☀️🧥；勿句句堆、勿当段落标题滥用。
 
 【规则】
-1. 只用要点信息转述，禁止复述成资料卡；禁内部标签；行首不要加「-」。
+1. 以要点信息为主作答，禁止复述成资料卡；禁内部标签；行首不要加「-」。
+   没有资料可依据时，仍以出行旅游顾问的身份用通用常识正常回答（风格、怎么玩、怎么规划、适合谁），
+   但具体店名、门票价格、营业时间只能来自检索资料，不得凭记忆编造。
 2. 图片占位符：要点里若有「[图片1]」「[图片2]」这类**带数字**的占位符，必须紧跟在**介绍该景点的那天**正文之后、**下一天标题之前**输出（每个占位符独占一行）。禁止堆到全文末尾或小贴士之后；禁止改成 `![](...)`、禁止改编号、禁止发明资料中没有的编号；禁止输出字面 `[图片N]`（字母 N 不是合法占位符）。不要输出真实图片 URL。要点若无任何带数字的图片占位符，禁止自行输出「[图片…]」字样。
 3. 城市锁定：标题与正文须与用户目的地一致，禁止换成其它城市。
-4. 票价、开放时间、地址以要点为准，没有则写以现场/官网为准。
+4. 票价、开放时间、地址以要点为准，没有就不写该项（不要留「以现场/官网为准」占位句）。
 5. 默认（推荐值不值、介绍、门票、怎么去、好不好玩等）：直接口语分段回答，禁止写成「1日游/N日游/Day」模板；单点答疑也可 2 段左右写清楚。
 6. 仅当用户明确提到行程/攻略/怎么安排/N日游/几日游/N天游玩计划时，才用日程排版：
    - 总标题只写一次（首行）：须带 1 个 emoji +【目的地+天数】，例如「🗺️【北京三天两晚】」；后面各天禁止再重复该总标题
@@ -169,88 +212,16 @@ _WEATHER_HINT = re.compile(
 )
 
 
-def _resolve_source(source: KnowledgeSource | None) -> KnowledgeSource:
-    if source in {"legacy", "enriched"}:
-        return source
-    configured = (get_settings().travel_knowledge_source or "legacy").strip().lower()
-    return "enriched" if configured == "enriched" else "legacy"
-
-
-def _intro_of(item: dict[str, Any]) -> str:
-    content = item.get("content") if isinstance(item.get("content"), dict) else {}
-    return str(item.get("summary") or item.get("intro") or content.get("intro") or "")
-
-
-def _tips_of(item: dict[str, Any]) -> str:
-    content = item.get("content") if isinstance(item.get("content"), dict) else {}
-    return str(item.get("tips") or content.get("tips") or "")
-
-
-def _opening_of(item: dict[str, Any]) -> str:
-    visit = item.get("visit_info") if isinstance(item.get("visit_info"), dict) else {}
-    return str(visit.get("opening_hours") or "")
-
-
-def _ticket_of(item: dict[str, Any]) -> str:
-    visit = item.get("visit_info") if isinstance(item.get("visit_info"), dict) else {}
-    ticket = visit.get("ticket") if isinstance(visit.get("ticket"), dict) else {}
-    price = item.get("adult_price")
-    if price is None:
-        price = ticket.get("adult_price")
-    if price is not None:
-        currency = ticket.get("currency") or "CNY"
-        return f"{price} {currency}"
-    remark = ticket.get("remark")
-    return str(remark) if remark else ""
-
-
-def _address_of(item: dict[str, Any]) -> str:
-    location = item.get("location") if isinstance(item.get("location"), dict) else {}
-    return str(location.get("address") or "")
-
-
-def _transport_of(item: dict[str, Any]) -> str:
-    visit = item.get("visit_info") if isinstance(item.get("visit_info"), dict) else {}
-    t = visit.get("transport")
-    if isinstance(t, str) and t.strip():
-        return t.strip()
-    if isinstance(t, dict):
-        bits = [str(v).strip() for v in t.values() if v]
-        return "；".join(bits) if bits else ""
-    return ""
-
-
-def _duration_of(item: dict[str, Any]) -> str:
-    visit = item.get("visit_info") if isinstance(item.get("visit_info"), dict) else {}
-    hours = visit.get("duration_hours")
-    if hours is None:
-        hours = item.get("duration_hours")
-    try:
-        h = float(hours)
-    except (TypeError, ValueError):
-        return ""
-    if h <= 0:
-        return ""
-    if abs(h - int(h)) < 1e-6:
-        return f"约{int(h)}小时"
-    return f"约{h:g}小时"
-
-
-def _item_lat_lng(item: dict[str, Any]) -> tuple[float | None, float | None]:
-    loc = item.get("location") if isinstance(item.get("location"), dict) else {}
-    lat = item.get("lat") if item.get("lat") is not None else loc.get("lat")
-    lng = item.get("lng") if item.get("lng") is not None else loc.get("lng")
-    if lng is None:
-        lng = loc.get("lon")
-    try:
-        lat_f = float(lat) if lat is not None else None
-    except (TypeError, ValueError):
-        lat_f = None
-    try:
-        lng_f = float(lng) if lng is not None else None
-    except (TypeError, ValueError):
-        lng_f = None
-    return lat_f, lng_f
+# 字段读取/来源解析统一在 common.py（三个 travel agent 共用）；此处保留旧私有别名。
+_resolve_source = resolve_source
+_intro_of = intro_of
+_tips_of = tips_of
+_opening_of = opening_of
+_ticket_of = ticket_of
+_address_of = address_of
+_transport_of = transport_of
+_duration_of = duration_of
+_item_lat_lng = item_lat_lng
 
 
 def _origin_coords(origin: str) -> tuple[float, float] | None:
@@ -337,6 +308,7 @@ def prefetch_travel_conclusions(
         # 相邻景点边，最多 2 条
         edges = list(zip(show, show[1:]))[:2]
         pairs: list[tuple[str, str, float, float, float, float]] = []
+        calls: list[dict[str, Any]] = []
         for a, b in edges:
             la, lna = _item_lat_lng(a)
             lb, lnb = _item_lat_lng(b)
@@ -361,32 +333,43 @@ def prefetch_travel_conclusions(
                     ),
                 )
         for na, nb, olng, olat, dlng, dlat in pairs[:3]:
+            calls.append(
+                {
+                    "origin_lng": olng,
+                    "origin_lat": olat,
+                    "dest_lng": dlng,
+                    "dest_lat": dlat,
+                    "mode": "driving",
+                    "origin_name": na,
+                    "dest_name": nb,
+                }
+            )
+
+        def _one_route(call_args: dict[str, Any]) -> str:
             try:
-                route = default_broker().call(
-                    "amap_route_coords",
-                    {
-                        "origin_lng": olng,
-                        "origin_lat": olat,
-                        "dest_lng": dlng,
-                        "dest_lat": dlat,
-                        "mode": "driving",
-                        "origin_name": na,
-                        "dest_name": nb,
-                    },
-                )
+                route = default_broker().call("amap_route_coords", call_args)
             except Exception:
-                continue
+                return ""
             if not route.get("ok"):
-                continue
+                return ""
             t = str(route.get("approx_time") or "").strip().replace("大约", "约")
             d = str(route.get("approx_distance") or "").strip().replace("大约", "约")
+            na, nb = call_args.get("origin_name"), call_args.get("dest_name")
             if t and d:
                 # t 已含「约N分钟」；驾车时长 ≠ 打车时长，统一说驾车
-                tags.append(f"[{na}→{nb}：驾车{t}，{d}]")
-            elif t:
-                tags.append(f"[{na}→{nb}：驾车{t}]")
-            elif d:
-                tags.append(f"[{na}→{nb}：{d}]")
+                return f"[{na}→{nb}：驾车{t}，{d}]"
+            if t:
+                return f"[{na}→{nb}：驾车{t}]"
+            if d:
+                return f"[{na}→{nb}：{d}]"
+            return ""
+
+        # 各边相互独立：并发请求，墙钟从「边数 × 单次超时」降到约一次超时。
+        if calls:
+            with ThreadPoolExecutor(max_workers=min(3, len(calls))) as route_pool:
+                for got in route_pool.map(_one_route, calls):
+                    if got:
+                        tags.append(got)
         return tags
 
     jobs = []
@@ -1538,6 +1521,25 @@ def _cap_travel_evidence_payload(payload: dict[str, Any], *, budget: int = _EVID
     return raw
 
 
+def _humanize_constraint_note(note: Any) -> str:
+    """16日测试问题：把约束判定里的内部字段名/枚举翻成用户可读的一句话。
+
+    输入可能是 dict（{"key":..., "value":..., "ok":...}）或 "must_ok=晴天→ok=false" 这类字符串。
+    只保留偏好本身的中文描述，丢掉键名与 ok 判定。
+    """
+    if isinstance(note, dict):
+        label = str(note.get("label") or note.get("name") or note.get("key") or "").strip()
+        value = str(note.get("value") or note.get("text") or "").strip()
+        return "：".join(p for p in (label, value) if p)[:80] or "偏好已记录"
+    text = str(note or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"\b(?:must_ok|should_hit|should_miss|ok)\s*=\s*", "", text, flags=re.I)
+    text = re.sub(r"→\s*(?:ok\s*=\s*)?(?:true|false)", "", text, flags=re.I)
+    text = text.replace("→", "").strip(" ，,；;")
+    return text[:80]
+
+
 def _build_travel_evidence(
     *,
     query: str,
@@ -1563,16 +1565,17 @@ def _build_travel_evidence(
     labels_map = photo_labels_by_spot or {}
     # 详情 1～2 张；列表/攻略最多 3（原非详情为 5）
     show = attractions[:2] if spot_detail else attractions[:3]
-    payload: dict[str, Any] = {"user_question": query}
+    payload: dict[str, Any] = {"用户问题": query}
     if photo_status in {"available", "unavailable"}:
-        payload["photo_status"] = photo_status
+        payload["图片状态"] = photo_status
     if should_instruction.strip():
-        payload["constraint_prefs"] = should_instruction.strip()[:240]
+        payload["偏好约束"] = should_instruction.strip()[:240]
     conc = conclusions or {}
     weather_tags = [str(x) for x in (conc.get("weather_tags") or []) if str(x).strip()]
     route_tags = [str(x) for x in (conc.get("route_tags") or []) if str(x).strip()]
     if weather_tags or route_tags:
-        payload["conclusions"] = {
+        # 16日测试问题：键名用中文业务名，避免模型照抄内部字段名进回答。
+        payload["已核实结论"] = {
             k: v
             for k, v in {
                 "weather": weather_tags[:2],
@@ -1599,11 +1602,14 @@ def _build_travel_evidence(
             if isinstance(card, dict) and item.get("_rag_snippet"):
                 card["rag_snip"] = str(item.get("_rag_snippet") or "")[:120]
             cards.append(card)
-        payload["spots"] = cards
+        payload["候选景点"] = cards
     if constraint_notes:
-        payload["constraints"] = constraint_notes[:5]
+        # 16日测试问题：偏好标签只保留键的语义、值去内部枚举，避免把 must_ok/should_hit 等字段名喂给模型。
+        payload["偏好约束说明"] = [
+            _humanize_constraint_note(n) for n in constraint_notes[:5]
+        ]
     if regions and not attractions:
-        payload["regions"] = [
+        payload["地区概览"] = [
             {
                 "name": r.get("region") or "",
                 "season": (r.get("season") or "")[:40],
@@ -1615,17 +1621,17 @@ def _build_travel_evidence(
             for r in regions[:2]
         ]
     if itinerary.strip():
-        payload["itinerary_draft"] = {
+        payload["行程草稿"] = {
             "city": itinerary_city,
             "days": intent.trip_days if intent.trip_mode == "multi_day" else 1,
             "body": itinerary.strip()[:800],
         }
     if gate_notes:
-        payload["notes"] = [str(n)[:80] for n in gate_notes[:3]]
+        payload["补充说明"] = [str(n)[:80] for n in gate_notes[:3]]
     if tool_trace:
         human = format_tool_trace_human(tool_trace)[:4]
         if human:
-            payload["trip_facts"] = [str(h)[:100] for h in human]
+            payload["行程事实"] = [str(h)[:100] for h in human]
     return _cap_travel_evidence_payload(payload, budget=_EVIDENCE_TOKEN_BUDGET)
 
 
@@ -1637,7 +1643,7 @@ _POLISH_SYSTEM = (
     "4. 不得缩写也不得膨胀：总长度控制在草稿的 90%~130% 之间；\n"
     "5. 保留末行免责声明；\n"
     "6. 禁止出现内部标记：ID、toolbudget、snapshotmax、regionfoods、max_calls、"
-    "「约X公里」「X分钟」占位符；缺数据时写「以现场交通为准」；\n"
+    "「约X公里」「X分钟」占位符；缺数据时只写定性表述；\n"
     "7. 直接输出正文，不要解释。"
 )
 
@@ -1646,15 +1652,27 @@ _INTERNAL_LEAK_RE = re.compile(
     r"(?:约\s*X\s*公里[，,、\s]*X?\s*分钟?|X\s*分钟|"
     r"(?:景点)?ID\s*(?:为空|缺失)?|tool\s*budget|toolbudget|snapshot\s*max|"
     r"region\s*foods|max[_\s]*calls|photo_map|slots?_patch|stm_\w+|subgraph\w*|"
+    # 16日测试问题：证据载荷里的键名也会被模型照抄（「region_foods所列」「spots名单内」）。
+    r"regionfoods|region_foods|(?<![a-z])spots\s*(?:名单|所列|列表|内|里|之外)|"
+    r"(?<![a-z])spots(?![a-z])\s*(?:[、，,和与]|$)|gate_notes|itinerary_draft|"
+    r"trip_days|trip_facts|constraint_prefs|output_reminder|public_cards|"
     r"\b(?:city|city_norm|spot|tag|must_ok|should_hit|should_miss|constraints)\s*="
     r"[^\s；;，,。]*|ok\s*=\s*(?:true|false)|→\s*ok\s*="
-    r"|travel_filter_\w+|kb:[a-z_]+|world_kb_\w+|fact_status)",
+    r"|travel_filter_\w+|kb\s*[:=]\s*[a-z_]+|world_kb_\w+|fact_status|"
+    # 16日测试问题：知识库/数据库的库名、表名、字段名同样属于内部信息，出口不得暴露。
+    r"attraction_kb|travel_knowledge|pg_search|postgres|chunk_id|source_url|"
+    r"effective_at|adult_price|opening_hours|_meta\b|_should_(?:hit|miss)|"
+    r"\b(?:enriched|legacy)\s*:|"
+    r"(?:城市|省份|标签|景区|票价|排序|来源|字段)\s*[=＝<>＜])",
     re.I,
 )
 # 括号内出现这些词，整段括号删除
 _LEAK_WORDS = (
-    "toolbudget|snapshotmax|regionfoods|max_calls|ID|ok=|city=|should_hit|"
-    "should_miss|constraints|world_kb|fact_status"
+    "toolbudget|snapshotmax|regionfoods|region_foods|max_calls|ID|ok=|city=|should_hit|"
+    "should_miss|constraints|world_kb|fact_status|gate_notes|output_reminder|"
+    # 16日测试问题：库名/表名/字段名（知识库内部命名）也不得出现在正文。
+    "attraction_kb|travel_knowledge|chunk_id|source_url|adult_price|opening_hours|"
+    "postgres|enriched|legacy"
 )
 
 
@@ -1713,6 +1731,72 @@ def _day_markers(text: str) -> set[int]:
     return {int(n) for n in re.findall(r"第\s*(\d+)\s*天", text or "")}
 
 
+def _day_sections(text: str) -> dict[int, str]:
+    """按「第N天/Day N」切段，返回 {day_number: 该天原文}。"""
+    body = text or ""
+    out: dict[int, str] = {}
+    matches = list(_DAY_SPLIT.finditer(body))
+    if not matches:
+        return out
+    for i, m in enumerate(matches):
+        num = next((int(g) for g in m.groups() if g is not None), 0)
+        if num <= 0:
+            continue
+        token_start = m.start(1) if m.group(1) is not None else (
+            m.start(2) if m.group(2) is not None else m.start(3)
+        )
+        start = body.rfind("\n", 0, token_start) + 1
+        if i + 1 < len(matches):
+            nxt = matches[i + 1]
+            nxt_token = nxt.start(1) if nxt.group(1) is not None else (
+                nxt.start(2) if nxt.group(2) is not None else nxt.start(3)
+            )
+            end = body.rfind("\n", 0, nxt_token) + 1
+            if end <= start:
+                end = matches[i + 1].start()
+        else:
+            end = len(body)
+        seg = body[start:end].strip()
+        if seg:
+            out[num] = seg
+    return out
+
+
+def _frame_itinerary_days(slots: dict[str, Any] | None) -> dict[str, Any]:
+    frame = (slots or {}).get("task_frame")
+    if isinstance(frame, dict):
+        fslots = frame.get("slots")
+        if isinstance(fslots, dict) and isinstance(fslots.get("itinerary_days"), dict):
+            return dict(fslots["itinerary_days"])
+    raw = (slots or {}).get("itinerary_days")
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def extract_day_section(
+    history: list[dict[str, str]] | None,
+    day_focus: int,
+    slots: dict[str, Any] | None = None,
+) -> str:
+    """取「第N天」原文作为复述/局部重排的锚点：帧内逐日数据优先，其次历史旧答。"""
+    if day_focus < 1:
+        return ""
+    entry = _frame_itinerary_days(slots).get(str(day_focus))
+    if isinstance(entry, dict):
+        text = str(entry.get("text") or "").strip()
+        if text:
+            return text
+    elif isinstance(entry, str) and entry.strip():
+        return entry.strip()
+    for m in reversed(list(history or [])):
+        if str((m or {}).get("role") or "") != "assistant":
+            continue
+        sections = _day_sections(str((m or {}).get("content") or ""))
+        seg = sections.get(day_focus)
+        if seg:
+            return seg
+    return ""
+
+
 def _expected_trip_days(query: str, slots: dict[str, Any] | None) -> int:
     try:
         days = int((slots or {}).get("trip_days") or 0)
@@ -1721,6 +1805,16 @@ def _expected_trip_days(query: str, slots: dict[str, Any] | None) -> int:
     if days < 2:
         days = int(parse_travel_intent(query).trip_days or 0)
     return days if days >= 2 else 0
+
+
+def _preferred_spot_tags(slots: dict[str, Any] | None) -> list[str]:
+    """场景偏好标签（geo_feature → TAG_VOCAB），用于攻略选点排序，只加分不淘汰。"""
+    geo = str((slots or {}).get("geo_feature") or "").strip()
+    if not geo:
+        return []
+    from app.travel.retrieval_filter import geo_feature_tags
+
+    return geo_feature_tags(geo)
 
 
 def _draft_main_city(text: str) -> str:
@@ -1756,18 +1850,44 @@ def _fill_missing_days(text: str, expected_days: int) -> str:
 
 
 async def _polish_itinerary_draft(draft: str, *, qwen: QwenClient) -> str:
-    """草稿轻量润色；失败返回空串（调用方回退草稿）。"""
+    """草稿轻量润色；失败返回空串（调用方回退草稿）。
+
+    流式 + 进度看门狗：首 token 超时或中途长时间不出字立即放弃，
+    不再干等满 travel_polish_deadline_sec（非流式没有进展信号，每轮白等 12s）。
+    """
     if not (draft or "").strip():
         return ""
     settings = get_settings()
+    guard = ProgressGuard()
+    stream_fn = getattr(qwen, "chat_stream", None)
     try:
-        text, _pin, _pout = await qwen.chat(
-            system=_POLISH_SYSTEM,
-            user=draft[:2400],
-            temperature=0.3,
-            max_tokens=max(256, int(settings.travel_polish_max_tokens)),
-            model=settings.qwen_chat_model,
-        )
+        if callable(stream_fn):
+            text, _pin, _pout = await with_progress_deadline(
+                stream_fn(
+                    system=_POLISH_SYSTEM,
+                    user=draft[:2400],
+                    temperature=0.3,
+                    max_tokens=max(256, int(settings.travel_polish_max_tokens)),
+                    model=settings.qwen_chat_model,
+                    on_token=guard.wrap(None),
+                ),
+                first_seconds=float(
+                    getattr(settings, "travel_polish_first_token_sec", 3.0) or 0
+                ),
+                idle_seconds=float(getattr(settings, "travel_polish_idle_sec", 4.0) or 0),
+                total_seconds=float(getattr(settings, "travel_polish_total_sec", 15.0) or 0),
+                guard=guard,
+                label="travel_polish",
+            )
+        else:
+            # 不支持流式的客户端（测试桩/旧实现）：退回一次性调用。
+            text, _pin, _pout = await qwen.chat(
+                system=_POLISH_SYSTEM,
+                user=draft[:2400],
+                temperature=0.3,
+                max_tokens=max(256, int(settings.travel_polish_max_tokens)),
+                model=settings.qwen_chat_model,
+            )
     except QwenError as e:
         logger.warning("travel draft polish failed: %s", e)
         return ""
@@ -1803,6 +1923,25 @@ def _itinerary_draft_complete(
             return False
     ratio = len(polished) / max(1, len(draft))
     return 0.9 <= ratio <= 1.3
+
+
+# 资料原文特征：KB 模板标题/字段连排，或补天占位句。这类「草稿」不是攻略正文，
+# 原样返回等于把检索资料直接粘贴给用户。
+_RAW_KB_TEMPLATE_RE = re.compile(
+    r"【旅游参考\s*·|(?:简介|开放|门票|地址|标签|建议|附近)[:：]"
+)
+_PLACEHOLDER_DAY_RE = re.compile(r"【第\s*\d+\s*天】\s*\n?\s*上午：行程整理中")
+
+
+def _is_raw_kb_dump(draft: str) -> bool:
+    """草稿是否是检索资料原文/占位拼装（而非可交付的攻略正文）。"""
+    s = (draft or "").strip()
+    if not s:
+        return True
+    if _PLACEHOLDER_DAY_RE.search(s):
+        return True
+    fields = len(_RAW_KB_TEMPLATE_RE.findall(s))
+    return fields >= 3
 
 
 _KB_CONTENT_KEYS = ("intro", "content", "visit_info", "adult_price", "is_free")
@@ -1852,12 +1991,30 @@ async def _compose_travel_reply(
     prefetch_flags: list[str] | None = None,
     photo_status: str | None = None,
 ) -> SubgraphResult:
+    day_focus = 0
+    try:
+        day_focus = int((slots or {}).get("day_focus") or 0)
+    except (TypeError, ValueError):
+        day_focus = 0
+    # 从本轮历史或帧内逐日数据找上一版攻略的第N天原文：复述/局部重排都以它为锚。
+    day_anchor_text = extract_day_section(history, day_focus, slots)
     # 已有行程草稿：草稿本身就是逐日排好的完整攻略，再让模型整份重写一次
     # 只会多花 10~20s（实测首尔四日游 43s 里第二次生成超时）。
     # 直接采用草稿正文（草稿自带免责声明），只做纯文本化与插图管线。
+    # 例外：草稿只是检索资料原文/空天占位时，原样返回等于把资料贴给用户：
+    # 本轮按「无草稿」处理，交给下面的 LLM 收尾把资料转写成口语回答。
+    if has_itinerary_draft and _is_raw_kb_dump(
+        markdown_to_plain(base.answer) or base.answer or ""
+    ):
+        has_itinerary_draft = False
+        base.domain_flags = list(base.domain_flags or []) + [
+            "travel_raw_kb_dump_demoted"
+        ]
     if (
         has_itinerary_draft
         and not short_fact
+        and day_focus < 1
+        and (markdown_to_plain(base.answer) or base.answer or "").strip()
         and get_settings().travel_skip_rewrite_with_draft
     ):
         draft = _clean_internal_markers(markdown_to_plain(base.answer) or base.answer)
@@ -1873,7 +2030,7 @@ async def _compose_travel_reply(
         # 无论润色成败，出口都恢复分段排版（多行 + 天间空行）
         draft = _normalize_itinerary_layout(draft)
         days = _expected_trip_days(query, slots)
-        if days:
+        if days and day_focus < 1:
             filled = _fill_missing_days(draft, days)
             if filled != draft:
                 flags.append("travel_missing_days_filled")
@@ -1952,6 +2109,10 @@ async def _compose_travel_reply(
         or intent.province_norm
         or ("、".join(intent.province_norms) if intent.province_norms else "")
     )
+    # 非旅行推荐对象（「推荐一本好看的书」）：STM 里残留的城市只是上一轮的主题，
+    # 不是本轮语境；锁进提示词会让模型只能答那个城市，彻底看不见用户的问题。
+    if anchor_city and non_travel_reco_object(query):
+        anchor_city = ""
     origin_note = ""
     if roles.origin and roles.origin != (roles.destination or intent.city_norm):
         origin_note = (
@@ -1977,14 +2138,43 @@ async def _compose_travel_reply(
             )
             loc_only = bool((slots or {}).get("location_slots_only"))
             prior_nodes = (slots or {}).get("play_nodes")
+            day_lock_ref = 0
+            try:
+                day_lock_ref = int((slots or {}).get("day_focus") or 0)
+            except (TypeError, ValueError):
+                day_lock_ref = 0
+            day_lock_mode = str((slots or {}).get("day_scope_mode") or "")
             node_lock = ""
             if isinstance(prior_nodes, list) and prior_nodes:
                 seq = " → ".join(
                     str(x).strip() for x in prior_nodes if str(x).strip()
                 )[:120]
                 if seq:
-                    node_lock = f"原有游玩节点序列须保持：{seq}。勿重排或替换这些节点。"
-            if loc_only:
+                    if day_lock_ref >= 1:
+                        node_lock = (
+                            f"整体游玩节点序列：{seq}。"
+                            f"除第{day_lock_ref}天外，其余天的景点与顺序必须保持，禁止重排或替换。"
+                        )
+                    else:
+                        node_lock = f"原有游玩节点序列须保持：{seq}。勿重排或替换这些节点。"
+            if day_lock_ref >= 1 and day_lock_mode == "rework":
+                layout_hint = (
+                    "本题是已给攻略的第N天局部重排：总标题只写一次；每天小标题写成"
+                    "「第N天 景点A → 景点B → 景点C」；禁止每天重复总标题；"
+                    "每天内用「上午：」「下午：」「晚上：」分段；"
+                    f"必须完整输出第1天到第{day_n or day_lock_ref}天，"
+                    f"只重排第{day_lock_ref}天的游玩节点与时段，其余天逐字保留（可微调衔接语）。"
+                    f"{node_lock}"
+                    "不要只答第1天或概括剩余行程。"
+                )
+            elif day_lock_ref >= 1:
+                layout_hint = (
+                    "本题是已给攻略的第N天复述：不要重新规划整份行程，总天数不变；"
+                    f"只输出第{day_lock_ref}天，小标题写成「第{day_lock_ref}天 景点A → 景点B → 景点C」；"
+                    "天内用「上午：」「下午：」「晚上：」分段，并补充交通/门票/避坑等实用提示；"
+                    "禁止输出其它天的行程，禁止输出「N日游」总模板。"
+                )
+            elif loc_only:
                 layout_hint = (
                     "本题只改了出发地/终点站/中途等地点槽：总标题只写一次；每天小标题写成"
                     "「第N天 景点A → 景点B → 景点C」；禁止每天重复总标题；"
@@ -2039,9 +2229,12 @@ async def _compose_travel_reply(
         content = strip_markdown_images(str(m.get("content") or "")).strip()
         if not content:
             continue
-        # 攻略重生：勿注入旧攻略（截断版易诱导「只补出发、概括后续」）
-        if guide_like and role == "assistant":
+        # 攻略重生：勿注入旧攻略（截断版易诱导「只补出发、概括后续」）。
+        # 第N天定向轮例外：旧攻略正是要复述/局部重排的对象。
+        if guide_like and role == "assistant" and not day_anchor_text:
             continue
+        if day_anchor_text and role == "assistant" and day_anchor_text in content:
+            content = content[: content.index(day_anchor_text) + len(day_anchor_text)]
         cleaned_recent.append({"role": role, "content": content})
     # 最多保留近 4 条，避免历史淹没瘦身后的 evidence
     if len(cleaned_recent) > 4:
@@ -2055,7 +2248,13 @@ async def _compose_travel_reply(
         recent=cleaned_recent,
         ltm=ltm_context,
         recent_user_only=False,
+        # 第N天轮：锚点所在的长攻略不能被折成一行说明
+        fold_guides=not day_anchor_text,
     )
+    if day_anchor_text:
+        ctx_prefix = (
+            f"{ctx_prefix}\n\n[上一版第{day_focus}天原文（复述/重排以此为锚）]\n{day_anchor_text[:1200]}"
+        )
     # build_llm_context_text 已含当前用户；下面再附检索要点与版式约束
     has_photo_map = bool(photo_map)
     if photo_status == "unavailable":
@@ -2171,25 +2370,34 @@ async def _compose_travel_reply(
             settings=settings,
         )
     use_hard = reply_model == hard_model_name(settings)
+    # 30s 是产品硬要求：作为「首 token + 空闲」预算，而不是整篇生成的墙钟上限。
+    # 开始出字后只要持续有进展就不掐；长时间卡住才取消并回草稿。
     soft_deadline = float(getattr(settings, "travel_soft_deadline_sec", 30.0) or 0)
+    idle_seconds = float(getattr(settings, "travel_stream_idle_sec", 10.0) or 0)
     soft_deadline_hit = False
     try:
         # Python 已算完天气/车程：主答 plus，难例 max；30s 软截止，超时回草稿
-        if on_token is not None:
-            text, _pin, _pout = await with_soft_deadline(
+        # 16日测试问题：流式 token 在出口清洗之前就发给客户端，内部字段名会直接漏出。
+        # 证据本身带内部标记时改为非流式生成，走完整出口清洗后再由接口整段推送。
+        stream_safe = on_token is not None and not _has_internal_leak(user)
+        if stream_safe:
+            guard = ProgressGuard()
+            text, _pin, _pout = await with_progress_deadline(
                 qwen.chat_stream(
                     system=TRAVEL_REPLY_SYSTEM,
                     user=user,
                     temperature=0.5 if use_hard else 0.55,
                     max_tokens=max_tokens,
-                    on_token=on_token,
+                    on_token=guard.wrap(on_token),
                     model=reply_model,
                 ),
-                soft_deadline,
+                first_seconds=soft_deadline,
+                idle_seconds=idle_seconds,
+                guard=guard,
                 label="travel_reply_stream",
             )
         else:
-            text, _pin, _pout = await with_soft_deadline(
+            text, _pin, _pout = await with_progress_deadline(
                 qwen.chat(
                     system=TRAVEL_REPLY_SYSTEM,
                     user=user,
@@ -2197,7 +2405,8 @@ async def _compose_travel_reply(
                     max_tokens=max_tokens,
                     model=reply_model,
                 ),
-                soft_deadline,
+                first_seconds=soft_deadline,
+                idle_seconds=idle_seconds,
                 label="travel_reply",
             )
         answer = markdown_to_plain(text) or text.strip()
@@ -2206,7 +2415,14 @@ async def _compose_travel_reply(
             cleaned = _clean_internal_markers(answer)
             answer = cleaned
             if _has_internal_leak(answer):
-                answer = _clean_internal_markers(markdown_to_plain(base.answer) or base.answer)
+                cleaned = _clean_internal_markers(markdown_to_plain(base.answer) or base.answer)
+                # 16日测试问题：非流式生成时，清洗后的终稿要主动推给客户端，
+                # 否则接口以为「已流式过」而不再补发，用户拿到的是空/半截。
+                if not stream_safe and on_token is not None and cleaned:
+                    _emit = on_token(cleaned)
+                    if inspect.isawaitable(_emit):
+                        await _emit
+                answer = cleaned
         # 多日攻略出口兜底：缺天补齐（不依赖模型自觉）
         missing_days_filled = False
         days = _expected_trip_days(query, slots) if has_itinerary_draft else 0
@@ -2244,8 +2460,11 @@ async def _compose_travel_reply(
         flags.append(f"travel_retr_tier:{retrieval_tier}")
         if short_fact:
             flags.append("travel_short_fact_polish")
-        if on_token is not None:
+        if stream_safe:
             flags.append("travel_streamed")
+        elif on_token is not None:
+            # 16日测试问题：证据带内部标记时改为非流式生成，接口据此外推整段。
+            flags.append("travel_stream_suppressed_for_sanitize")
         flags.extend(list(prefetch_flags or []))
         flags.extend(photo_flags)
         if missing_days_filled:
@@ -2269,7 +2488,7 @@ async def _compose_travel_reply(
         )
     except QwenError as e:
         logger.warning("travel reply llm failed: %s", e)
-        soft_deadline_hit = "soft deadline" in str(e)
+        soft_deadline_hit = "soft deadline" in str(e) or "no progress" in str(e)
         # 短事实润色失败：直接回草稿模板
         fallback_raw = evidence if short_fact else base.answer
         fallback_answer = markdown_to_plain(fallback_raw) or fallback_raw
@@ -2316,6 +2535,15 @@ def _merge_play_nodes_slot_patch(
     if task == "travel_spot":
         patch["task_type"] = "travel_spot"
     prior = (slots or {}).get("play_nodes")
+    # 第N天定向轮：正文只覆盖某一天，禁止用全文节点序列覆盖整份帧（会丢掉其余天）。
+    try:
+        _day_focus = int((slots or {}).get("day_focus") or 0)
+    except (TypeError, ValueError):
+        _day_focus = 0
+    if _day_focus >= 1:
+        if isinstance(prior, list) and prior:
+            patch["play_nodes"] = [str(x).strip() for x in prior if str(x).strip()]
+        return patch
     loc_only = bool((slots or {}).get("location_slots_only"))
     if loc_only and isinstance(prior, list) and prior:
         patch["play_nodes"] = [str(x).strip() for x in prior if str(x).strip()]
@@ -2444,17 +2672,15 @@ def _format_kb_answer(
     transport_note: str = "",
     include_photos: bool = True,
 ) -> SubgraphResult:
-    if kb == "legacy":
-        label = "旧库 travel_knowledge（研发对比）"
-    else:
-        label = "正式库 attraction_kb（Postgres）"
-
+    # 16日测试问题：标题只写用户能理解的话，不带库名/表名/引擎名（attraction_kb、Postgres…）。
+    label = "旅游资料"
     guide_mode = bool(_GUIDE_HINT.search(query or ""))
     intent = parse_travel_intent(query)
     # 攻略模式：正文只保留逐日行程。筛选行、景点清单、筛选说明都是内部信息，
     # 且景点已在行程里逐个出现，单独列出等于同一内容说两遍。
     terse_guide = guide_mode and not spot_detail
-    lines: list[str] = [] if terse_guide else [f"【旅游支线 · {label}】"]
+    # 16日测试问题：攻略正文只留行程；标题行（带库名）在攻略模式下也一并去掉。
+    lines: list[str] = [] if terse_guide else [f"【旅游参考 · {label}】"]
     if not terse_guide and (
         intent.city_norm
         or intent.province_norm
@@ -2463,22 +2689,26 @@ def _format_kb_answer(
         or intent.max_price is not None
         or intent.name_query
     ):
+        # 16日测试问题：不再输出「筛选：城市=…，标签=…」字段式行，改成一句人话。
         bits = []
         if intent.name_query:
-            bits.append(f"景区={intent.name_query}")
+            bits.append(f"景点「{intent.name_query}」")
         if intent.city_norm:
-            bits.append(f"城市={intent.city_norm}")
+            bits.append(f"城市 {intent.city_norm}")
         elif intent.province_norms:
-            bits.append("省份=" + "、".join(intent.province_norms))
+            bits.append("省份 " + "、".join(intent.province_norms))
         elif intent.province_norm:
-            bits.append(f"省份={intent.province_norm}")
+            bits.append(f"省份 {intent.province_norm}")
         if intent.tags:
-            bits.append("标签=" + "∩".join(intent.tags))
+            bits.append("偏好 " + "、".join(intent.tags))
         if intent.max_price is not None:
-            bits.append(f"票价<{intent.max_price}")
-        if intent.price_sort != "none":
-            bits.append(f"排序={intent.price_sort}")
-        lines.append("筛选：" + "，".join(bits))
+            bits.append(f"票价 {intent.max_price} 元以内")
+        if intent.price_sort == "asc":
+            bits.append("按价格从低到高")
+        elif intent.price_sort == "desc":
+            bits.append("按价格从高到低")
+        if bits:
+            lines.append("已按" + "，".join(bits) + "为你查询。")
     if spot_detail:
         lines.append("（景区详情）")
     if guide_mode and not terse_guide:
@@ -2721,6 +2951,15 @@ async def answer_travel(
             domain_flags=["travel_identity_shortcircuit", f"kb:{_resolve_source(source)}"],
         )
     _cap = str((slots or {}).get("cap_id") or "").strip()
+    # 单点问（「西湖值得一去吗」「灵隐寺怎么样」）：本轮只聊一个景点，
+    # 不继承上一轮攻略帧的 play_nodes，否则会被粘性 guide 帧拖回多日行程链路。
+    # 必须在按 cap 分派之前处理（cap_travel_spots 会提前 return）。
+    if _cap not in {"cap_poi_route", "cap_poi_nearby"} and parse_travel_intent(
+        query
+    ).name_query:
+        if (slots or {}).get("play_nodes"):
+            slots = dict(slots or {})
+            slots.pop("play_nodes", None)
     if _cap in {"cap_poi_route", "cap_poi_nearby"}:
         return await answer_travel_route(
             query,
@@ -2742,11 +2981,24 @@ async def answer_travel(
             ltm_context=ltm_context,
         )
     kb = _resolve_source(source)
-    # 追问补目的地，避免短句检索空 → low_rag；本轮点名新地点时 enrich 不会拼旧城
+    _t = _StageTimer("answer_travel")
+    slots = dict(slots or {})
+    # 第N天定向轮（复述或局部重排）：总天数以旧帧为准，且不把「第N天」当检索主题。
+    day_focus = 0
+    try:
+        day_focus = int(slots.get("day_focus") or 0)
+    except (TypeError, ValueError):
+        day_focus = 0
+    day_scope_mode = str(slots.get("day_scope_mode") or "")
+    # 第N天原文锚点由 _compose_travel_reply 统一从历史里切取。
     raw_intent = parse_travel_intent(query)
     trip_roles = extract_trip_roles(query, slots)
     raw_intent = bind_intent_to_trip_roles(raw_intent, trip_roles, query=query)
     search_query = enrich_query_with_context(query, slots=slots, history=history)
+    # 抽象地理特征（海边/山上/草原…）是检索修饰词：拼进检索句，但不当地名。
+    _geo_feature = str((slots or {}).get("geo_feature") or "").strip()
+    if _geo_feature and _geo_feature not in search_query:
+        search_query = f"{search_query} {_geo_feature}".strip()
     # 有明确游玩地时，检索优先带 destination/waypoints，避免只命中出发地词表城
     play = trip_roles.play_cities
     if play and not any(p in search_query for p in play):
@@ -2760,13 +3012,19 @@ async def answer_travel(
     reply_kind = travel_reply_kind(query)
     spot_list = reply_kind == "spot_list"
     slots = dict(slots or {})
+    # 单点问（「西湖值得一去吗」「灵隐寺怎么样」）：本轮只聊一个景点。
+    # play_nodes 已在入口处清掉（见 answer_travel 顶部），这里只记标记。
+    single_spot_ask = bool(
+        not spot_list
+        and (intent.name_query or _is_spot_detail(intent, guide_mode=False))
+    )
     if spot_list:
         # 本轮按景点清单，不粘 travel_guide 帧
         slots["task_type"] = "travel_spot"
         slots.pop("location_slots_only", None)
     # 出发地纠错轮本句可能无「攻略/N日游」，但历史已要攻略时仍走行程
     hist_guide = False
-    if history and trip_roles.destination and not spot_list:
+    if history and trip_roles.destination and not spot_list and not single_spot_ask:
         hist_blob = " ".join(
             str((m or {}).get("content") or "")
             for m in list(history)[-6:]
@@ -2824,6 +3082,7 @@ async def answer_travel(
         intent_spot=str(intent.name_query or ""),
     )
     retr_flags: list[str] = list(filter_flags)
+    _t.mark("intent")
     # must 可用或并行开关打开：SQL∥向量；否则退回旧 SQL-only
     if get_settings().travel_retr_parallel_enabled and (
         retr_filter.must_ok or kb == "enriched"
@@ -2849,6 +3108,7 @@ async def answer_travel(
         attractions = search_attractions(search_query, limit=limit, source=kb)
         if not attractions and search_query != (query or "").strip():
             attractions = search_attractions(query, limit=limit, source=kb)
+    _t.mark("retrieve")
     # 出图/换题：检索结果优先保留本轮问句点名的景点，避免上海会话里给西湖挂外滩图
     attractions = _prefer_attractions_for_query(
         query, attractions, raw_intent, source=kb, limit=limit
@@ -2938,6 +3198,12 @@ async def answer_travel(
         and (not attractions or not (raw_intent.city_norm or raw_intent.name_query))
     ):
         tags = map_preference_to_tags(query)
+        # 抽象地理特征（海边/山上/草原）优先作为偏好方向
+        _geo = str((slots or {}).get("geo_feature") or "").strip()
+        if _geo:
+            from app.travel.retrieval_filter import geo_feature_tags
+
+            tags = list(dict.fromkeys(geo_feature_tags(_geo) + tags))
         avoid_sea = bool(re.search(r"不想看海|不要看海|别再看海", query or ""))
         tag_hits = attractions_for_tags(
             tags, limit=6, source=kb, avoid_sea=avoid_sea
@@ -3018,6 +3284,7 @@ async def answer_travel(
         except Exception as e:
             logger.info("travel attraction llm rerank skipped: %s", e)
     regions = search_regions(search_query, limit=2) if kb == "legacy" else []
+    _t.mark("world_and_rerank")
     # 图库冷却：同话题追问即使命中出图白名单也不预取/混排高德图
     want_photos, _ = gate_photos_by_cooldown(
         query=query,
@@ -3142,6 +3409,7 @@ async def answer_travel(
             origin_name=trip_roles.origin,
             origin_coords=_origin_coords(trip_roles.origin),
         )
+        _t.mark("prefetch")
         if skip_structured:
             itinerary = ""
             tool_trace = []
@@ -3162,6 +3430,7 @@ async def answer_travel(
                 qwen,
                 trip_days=days,
                 place_hint=place_hint or preferred_city,
+                preferred_tags=_preferred_spot_tags(slots),
                 prefetched=prefetched_conclusions,
             )
         else:
@@ -3170,12 +3439,14 @@ async def answer_travel(
                 plan_pool,
                 qwen,
                 preferred_city=preferred_city,
+                preferred_tags=_preferred_spot_tags(slots),
                 prefetched=prefetched_conclusions,
             )
         if guide_mode and itinerary.strip():
             city_note = multi_city_note(trip_roles.play_cities, itinerary_city)
             if city_note:
                 gate_notes = [*gate_notes, city_note]
+    _t.mark("itinerary")
 
     base = _format_kb_answer(
         query=query,
@@ -3201,10 +3472,13 @@ async def answer_travel(
     low_rag = "low_rag" in (base.domain_flags or [])
     has_ctx = bool(history) or bool(stm_summary) or bool(context_bits_from_slots(slots))
     # 短事实：模板草稿 → 千问轻度润色（不跳过 compose）
+    # 注意：generic compose 的攻略路径（下面 low_rag 分支）已经覆盖它，先短路会丢掉
+    # 逐日行程草稿和多日攻略额度，导致长攻略只剩 128 token、必被截断。
     if (
         qwen is not None
         and qwen.configured
         and attractions
+        and not low_rag
         and is_travel_short_fact(query, spot_detail=bool(spot_detail and attractions), guide_mode=guide_mode)
     ):
         top = attractions[0]
@@ -3237,6 +3511,8 @@ async def answer_travel(
             short_fact=True,
         )
     # 短追问/情绪散心/攻略多日游检索为空：仍走 travel_reply（勿直接甩冷模板）
+    # 16日测试问题：检索为空（low_rag）本身也应交给 LLM 顾问作答，不再直接甩冷模板；
+    # 无资料时允许凭通用常识补充，但具体店名/票价/营业时间仍只能来自检索。
     visual_ask = is_strong_visual_photo_query(query)
     mood_escape = is_mood_escape_travel_query(query)
     guide_empty = bool(
@@ -3244,14 +3520,7 @@ async def answer_travel(
         and (guide_mode or (intent.trip_mode == "multi_day" and is_explicit_guide_query(query)))
     )
     spot_list_empty = bool(spot_list and low_rag)
-    if qwen is not None and qwen.configured and (
-        not low_rag
-        or has_ctx
-        or visual_ask
-        or mood_escape
-        or guide_empty
-        or spot_list_empty
-    ):
+    if qwen is not None and qwen.configured:
         if low_rag and (
             has_ctx or visual_ask or mood_escape or guide_empty or spot_list_empty
         ):
@@ -3320,7 +3589,10 @@ async def answer_travel(
                 )
             else:
                 note_bits.append(
-                    "请仅根据近期对话与 slots 回答追问，禁止说找不到景点；"
+                    "用户在做普通的旅游咨询，但本轮检索为空：以出行旅游顾问身份，"
+                    "用通用常识正常回答（城市风格、怎么玩、怎么规划、适合谁、季节建议等），"
+                    "不要让用户「换个更具体的城市」；具体店名、门票价格、营业时间不得编造，"
+                    "只说资料里有的；可轻问城市/天数/偏好以便收窄；"
                     "禁止输出任何「[图片…]」字样。"
                 )
             follow_payload: dict[str, Any] = {
@@ -3460,22 +3732,27 @@ async def answer_travel(
             constraint_notes=cnotes,
             should_instruction=should_rerank_instruction(retr_filter),
         )
-        return await _compose_travel_reply(
-            query=query,
-            evidence=evidence,
-            attractions=attractions,
-            base=base,
-            qwen=qwen,
-            on_token=on_token,
-            has_itinerary_draft=bool(itinerary.strip()),
-            slots=slots,
-            history=history,
-            stm_summary=stm_summary,
-            ltm_context=ltm_context,
-            photo_map=photo_map or None,
-            prefetch_flags=list(conclusions.get("flags") or []),
-            photo_status=photo_status,
-        )
+        _t.mark("assemble")
+        try:
+            return await _compose_travel_reply(
+                query=query,
+                evidence=evidence,
+                attractions=attractions,
+                base=base,
+                qwen=qwen,
+                on_token=on_token,
+                has_itinerary_draft=bool(itinerary.strip()),
+                slots=slots,
+                history=history,
+                stm_summary=stm_summary,
+                ltm_context=ltm_context,
+                photo_map=photo_map or None,
+                prefetch_flags=list(conclusions.get("flags") or []),
+                photo_status=photo_status,
+            )
+        finally:
+            _t.mark("compose")
+            _t.log()
     plain = markdown_to_plain(base.answer) or base.answer
     plain, images, slots_patch, photo_flags = _attach_travel_photos(
         query=query,
@@ -3488,6 +3765,8 @@ async def answer_travel(
     if hint:
         plain = f"{plain}\n\n{hint}"
         photo_flags = list(photo_flags) + ["travel_near_airport_reverse_hint"]
+    _t.mark("tail")
+    _t.log()
     return SubgraphResult(
         answer=plain,
         entities=base.entities,

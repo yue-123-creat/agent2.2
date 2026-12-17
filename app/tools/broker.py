@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
@@ -275,6 +276,8 @@ class ToolBroker:
         self.billing = billing if billing is not None else ToolBilling()
         self.breaker = breaker if breaker is not None else CircuitBreaker()
         self.trace: list[ToolCallRecord] = []
+        # 每次调用的墙钟上限（在 spec 自带超时之上再收紧；0 = 只用 spec 超时）
+        self.timeout_cap_sec: float = 0.0
 
     # --- schema side ------------------------------------------------------
 
@@ -441,8 +444,12 @@ class ToolBroker:
         ctx: ToolContext | None,
     ) -> dict[str, Any]:
         effective_ctx = ctx or self.ctx
-        if spec.timeout_sec and spec.timeout_sec > 0:
-            return _call_with_timeout(spec.handler, args, effective_ctx, spec.timeout_sec)
+        timeout = float(spec.timeout_sec or 0)
+        cap = float(getattr(self, "timeout_cap_sec", 0) or 0)
+        if cap > 0:
+            timeout = min(timeout, cap) if timeout > 0 else cap
+        if timeout > 0:
+            return _call_with_timeout(spec.handler, args, effective_ctx, timeout)
         return spec.handler(args, effective_ctx)
 
     def _degrade(
@@ -607,17 +614,20 @@ def _call_with_timeout(
     ctx: ToolContext,
     timeout_sec: float,
 ) -> dict[str, Any]:
-    """Run a sync handler with a wall-clock timeout (worker thread)."""
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FTimeout
-    from concurrent.futures import wait
+    """Run a sync handler with a wall-clock timeout (shared worker pool)."""
+    from concurrent.futures import TimeoutError as _FTimeout
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(handler, args, ctx)
-        done, _ = wait([future], timeout=max(0.01, float(timeout_sec)))
-        if not done:
-            future.cancel()
-            raise TimeoutError(f"tool timeout after {timeout_sec}s")
-        return future.result()
+    future = _TOOL_POOL.submit(handler, args, ctx)
+    try:
+        return future.result(timeout=max(0.01, float(timeout_sec)))
+    except _FTimeout:
+        future.cancel()
+        raise TimeoutError(f"tool timeout after {timeout_sec}s") from None
+
+
+# 共享线程池：每次调用新建 ThreadPoolExecutor 会多一次线程创建/销毁，
+# 且超时后线程无法回收。池化后超时只是放弃等待，不影响后续调用。
+_TOOL_POOL: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="tool")
 
 
 def build_broker(
@@ -625,14 +635,21 @@ def build_broker(
     ctx: ToolContext | None = None,
     redis_client: Any | None = None,
     names: Iterable[str] | None = None,
+    timeout_cap_sec: float = 0.0,
 ) -> ToolBroker:
-    """Factory: broker scoped to an optional allowlist of tool names."""
+    """Factory: broker scoped to an optional allowlist of tool names.
+
+    未显式传 redis 时复用进程级 default_broker 的缓存：预取刚算过的
+    天气/路线，工具轮再调同参数时直接命中，不再打一次网络。
+    """
     ensure_registered()
     specs = TOOLS
     if names is not None:
         specs = {n: TOOLS[n] for n in names if n in TOOLS}
-    cache = ToolCache(redis_client=redis_client)
-    return ToolBroker(ctx=ctx, cache=cache, specs=specs)
+    cache = ToolCache(redis_client=redis_client) if redis_client is not None else default_broker().cache
+    broker = ToolBroker(ctx=ctx, cache=cache, specs=specs)
+    broker.timeout_cap_sec = max(0.0, float(timeout_cap_sec or 0))
+    return broker
 
 
 _default_broker: ToolBroker | None = None

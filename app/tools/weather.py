@@ -376,6 +376,56 @@ def format_weather_conclusion_tag(brief: dict[str, Any] | None) -> str:
     return f"[{place}：{core}]"
 
 
+def format_weather_reply(brief: dict[str, Any] | None) -> str:
+    """把预报结果写成给旅客看的一段中文（不含坐标、字段名或 Python 结构）。
+
+    例：西宁未来3天：今天多云转中雪，-6~-15℃；明天晴，-2~-12℃；后天小雪，-3~-10℃。
+    未来几天降水压力不大，可优先安排户外景点；注意温差添衣。
+    """
+    if not isinstance(brief, dict) or not brief.get("ok"):
+        place = str((brief or {}).get("place") or "").strip()
+        return (
+            f"{place}的天气暂时没查到，建议出行前再关注天气预报。"
+            if place
+            else WEATHER_UNAVAILABLE_REPLY
+        )
+    place = str(brief.get("place") or "").strip() or "当地"
+    days = brief.get("days") if isinstance(brief.get("days"), list) else []
+    ordinals = ("今天", "明天", "后天")
+    parts: list[str] = []
+    for i, d in enumerate(days):
+        if not isinstance(d, dict):
+            continue
+        label = ordinals[i] if i < len(ordinals) else (str(d.get("date") or "").strip() or f"第{i + 1}天")
+        text_day = str(d.get("text_day") or "").strip()
+        text_night = str(d.get("text_night") or "").strip()
+        if text_day and text_night and text_day != text_night and text_night != "未知":
+            cond = f"{text_day}转{text_night}"
+        else:
+            cond = text_day or text_night or "天气情况见预报"
+        tmin, tmax = d.get("tmin"), d.get("tmax")
+        if tmin is not None and tmax is not None:
+            temp = f"{tmax:g}~{tmin:g}℃"
+        elif tmax is not None:
+            temp = f"最高{tmax:g}℃"
+        elif tmin is not None:
+            temp = f"最低{tmin:g}℃"
+        else:
+            temp = ""
+        rain = d.get("rain_prob")
+        rain_txt = ""
+        if isinstance(rain, (int, float)) and float(rain) >= 0.3:
+            rain_txt = f"，降水概率{round(float(rain) * 100)}%"
+        bits = "，".join(x for x in (cond, temp) if x)
+        parts.append(f"{label}{bits}{rain_txt}")
+    if not parts:
+        return WEATHER_UNAVAILABLE_REPLY
+    head = f"{place}未来{len(parts)}天："
+    hint = str(brief.get("hint") or "").strip()
+    body = "；".join(parts) + "。"
+    return f"{head}{body}{hint}"
+
+
 def run_weather_query(*, city: str = "", days: int = 3) -> dict[str, Any]:
     """LLM tool 实现：无城市不查；API 失败统一降级文案。"""
     place = (city or "").strip()
@@ -402,7 +452,8 @@ def run_weather_query(*, city: str = "", days: int = 3) -> dict[str, Any]:
             "place": label or place,
             "reply": WEATHER_UNAVAILABLE_REPLY,
         }
-    return result
+    # 带上成文 reply：调用方（pipeline 直连）直接说话，不会把 dict 漏给用户。
+    return {**result, "reply": format_weather_reply(result)}
 
 
 def _handle_weather_query(args: dict[str, Any], _ctx: Any) -> dict[str, Any]:

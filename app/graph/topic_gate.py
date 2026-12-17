@@ -22,6 +22,11 @@ _TOPIC_PLACE_KEYS = (
 _TRIP_ROLE_KEYS = ("origin", "waypoints", "destination", "trip_legs", "city")
 _AIRPORT_KEYS = ("airport_code", "airport_name", "airport", "iata", "code")
 _IATA_RE = re.compile(r"\b([A-Za-z]{3})\b")
+# 纯动作短语（「逛一逛」「去看看」）：不是地名，槽位落地时直接丢弃。
+_ACTION_PHRASE_RE = re.compile(
+    r"(?:去|来|在)?(?:随便)?(?:逛|玩|看|走|转|溜达|溜|游|吃|喝|住|买|睡|歇)"
+    r"(?:一|两|几)?(?:逛|下|圈|转|看|走|会儿|会|个)?"
+)
 # parse_travel_intent 残留词，不能当换题锚点
 _PLACE_STOP = frozenset(
     {
@@ -327,6 +332,14 @@ def dispatch_params_mismatch(
     return False
 
 
+def _is_action_phrase(value: str) -> bool:
+    """「逛一逛」「去看看」「随便转转」这类动作短语不是地名（LLM 偶尔把动词抽进 city）。"""
+    v = _norm_place(value)
+    if not v or v in _PLACE_STOP or v in _GEO_DIRECTION:
+        return False
+    return bool(_ACTION_PHRASE_RE.fullmatch(v))
+
+
 def sanitize_slots_for_turn(
     raw_message: str,
     slots: dict[str, Any] | None,
@@ -350,7 +363,9 @@ def sanitize_slots_for_turn(
             keep = [
                 p
                 for p in parts
-                if p and (_place_in_text(p, raw) or _overlaps_any(p, turn_places))
+                if p
+                and not _is_action_phrase(p)
+                and (_place_in_text(p, raw) or _overlaps_any(p, turn_places))
             ]
             if not keep:
                 base.pop(k, None)
@@ -390,6 +405,7 @@ _TOPIC_SLOT_KEYS = (
     "province",
     "waypoints",
     "trip_legs",
+    "geo_feature",
     "airport_code",
     "airport_name",
     "airport",
@@ -403,6 +419,40 @@ _AIRPORT_TOPIC_KEYS = (
     "iata",
     "code",
 )
+
+
+def travel_context_for_turn(
+    query: str,
+    slots: dict[str, Any] | None = None,
+    history: list[dict[str, str]] | None = None,
+) -> bool:
+    """本轮是否有「真旅行语境」：用于槽位保留，弱线索单独命中不算。
+
+    判据：句中有旅行名词/已知地名/强景点线索/攻略规则词；或指代式追问且
+    上文有 travel 帧。与 `capability_scores` 的弱线索门控同一套语言。
+    """
+    q = str(query or "")
+    if not q:
+        return False
+    from app.graph.capabilities import (
+        _GUIDE_RULE_RE,
+        _SPOT_CONTEXT_RE,
+        _SPOT_STRONG_RE,
+        _has_spot_context,
+        match_known_place,
+        non_travel_reco_object,
+    )
+
+    if (
+        _SPOT_CONTEXT_RE.search(q)
+        or _SPOT_STRONG_RE.search(q)
+        or _GUIDE_RULE_RE.search(q)
+        or match_known_place(q)
+    ):
+        return True
+    if non_travel_reco_object(q):
+        return False
+    return _has_spot_context(q, slots, history)
 
 
 def prune_topic_slots(
@@ -753,6 +803,7 @@ def play_cities_from_slots(slots: dict[str, Any] | None) -> list[str]:
 
 def extract_play_nodes_from_itinerary(text: str) -> list[str]:
     """从「第N天 A → B → C」标题抽出游玩节点序列（景点名顺序）。"""
+    known = _known_place_names()
     nodes: list[str] = []
     seen: set[str] = set()
     for m in _DAY_TITLE_NODES_RE.finditer(text or ""):
@@ -761,9 +812,15 @@ def extract_play_nodes_from_itinerary(text: str) -> list[str]:
         for part in parts:
             name = re.sub(r"^[（(].*?[）)]\s*", "", part.strip())
             name = re.sub(r"\s*[（(].*$", "", name).strip(" ：:·•-")
+            # 日标题分隔符残留（「】杭州」「：千岛湖」）：剥掉标点后再判断
+            name = name.strip("】】】」』)）】、，,。；;：: ")
             if len(name) < 2 or name in seen or name in _PLACE_STOP:
                 continue
             if re.fullmatch(r"\d+", name):
+                continue
+            # 纯城市名不是「游玩节点」（出发/到达城市由 trip_roles 管），
+            # 但「杭州西湖」这类城市+景点仍保留。
+            if name in known:
                 continue
             seen.add(name)
             nodes.append(name)
